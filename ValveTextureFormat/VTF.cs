@@ -15,23 +15,72 @@ namespace Chisel.Import.Source.VPKTools
         public  int Height          { get; private set; }
 		public VTFImageFlag Flags   { get; private set; }
 		public bool HasAlpha        { get; private set; }
+		/// <summary>
+		/// Every texel of every frame has an alpha of exactly 1, as <see cref="HasAlpha"/> found looking at every one of a format
+		/// with an alpha channel. False for a format it does not look at - one without alpha, whose decoded alpha need not be 1
+		/// (BGRX8888's X) - and when a texel's alpha is anything else. What a texture written ahead is imported as takes it
+		/// (Texture2DImporter.FormatOfWritten) instead of looking at every texel again.
+		/// </summary>
+		public bool AlphaIsOne      { get; private set; }
+		/// <summary>
+		/// How many mip levels the file holds. Not the same question as TEXTUREFLAGS_NOMIP: vtex
+		/// sets that flag from a `nomip` line in the texture's .txt compile config and writes the full
+		/// chain anyway. Whether a texture has mips is this number; the flag is a hint to the engine's
+		/// binding, and reading it as "no mipmaps" would sample level 0 at every distance.
+		/// </summary>
+		public int MipmapCount      { get; private set; }
+		/// <summary>The texels are linear floats, which may run past 1 - how Source stores HDR.</summary>
+		public bool IsHDR           { get; private set; }
 
 
         public struct Frame
         {
+            /// <summary>The frame's image; for an environment map, its first face.</summary>
             public Color[] Pixels;
+            /// <summary>
+            /// The frame's images, each bottom row first like <see cref="Pixels"/>: one for a texture, and for an environment
+            /// map one per cube face in Source's order - +x, -x, +y, -y, +z, -z (vtf.h calls them right, left, back, front,
+            /// up, down) - sometimes followed by the spheremap fallback.
+            /// </summary>
+            public Color[][] Faces;
 		}
 
         public static VTF Read( Stream stream )
         {
-			var frames = LoadVTFFile(stream, out int width, out int height, out var flags, out var hasAlpha);
+			var frames = LoadVTFFile(stream, out int width, out int height, out var flags, out var hasAlpha, out var alphaIsOne, out var isHDR, out var mipmapCount);
 			return new VTF
 			{
 				Frames   = frames,
 				Width    = width,
 				Height   = height,
 				Flags    = flags,
-				HasAlpha = hasAlpha
+				HasAlpha = hasAlpha,
+				AlphaIsOne = alphaIsOne,
+				MipmapCount = mipmapCount,
+				IsHDR    = isHDR
+			};
+        }
+
+        /// <summary>
+        /// The texture as <see cref="Read"/> gives it but for its pixels: size, flags, mip count and whether it is HDR, with
+        /// no <see cref="Frames"/>, and <see cref="HasAlpha"/> false, since only the pixels tell. Null when the header is not
+        /// a texture's. Whether a texture imported earlier is still current takes no more than this
+        /// (Texture2DImporter.Reusable), where Read decodes every frame's largest mip: a million colours at 1024x1024.
+        /// </summary>
+        public static VTF ReadHeader( Stream stream )
+        {
+			LoadVTFFile(stream, out int width, out int height, out var flags, out _, out _, out var isHDR, out var mipmapCount, headerOnly: true);
+			if (width == 0 || height == 0)
+				return null;
+			return new VTF
+			{
+				Frames   = null,
+				Width    = width,
+				Height   = height,
+				Flags    = flags,
+				HasAlpha = false,
+				MipmapCount = mipmapCount,
+				IsHDR    = isHDR
 			};
         }
 
@@ -124,12 +173,16 @@ namespace Chisel.Import.Source.VPKTools
         }
 #endif
 
-        public static Frame[] LoadVTFFile(Stream stream, out int width, out int height, out VTFImageFlag flags, out bool hasAlpha)
+        /// <param name="headerOnly">Stop once the header is read: no frames (null), and hasAlpha and alphaIsOne false (<see cref="ReadHeader"/>).</param>
+        public static Frame[] LoadVTFFile(Stream stream, out int width, out int height, out VTFImageFlag flags, out bool hasAlpha, out bool alphaIsOne, out bool isHDR, out int mipmapCount, bool headerOnly = false)
 		{
 			width = 0;
 			height = 0;
 			flags = (VTFImageFlag)0;
             hasAlpha = false;
+            alphaIsOne = false;
+            isHDR = false;
+			mipmapCount = 1;
 			Frame[] frames = null;
 			if ( stream != null )
             {
@@ -137,7 +190,7 @@ namespace Chisel.Import.Source.VPKTools
                 if( signature == VTFHeader.signature )
                 {
                     #region Read Header
-                    VTFHeader vtfHeader;
+                    VTFHeader vtfHeader = default;
                     uint[]    version = new uint[] { DataParser.ReadUInt( stream ), DataParser.ReadUInt( stream ) };
                     vtfHeader.version       = ( version[0] ) + ( version[1] / 10f );
                     vtfHeader.headerSize    = DataParser.ReadUInt( stream );
@@ -152,6 +205,7 @@ namespace Chisel.Import.Source.VPKTools
 					vtfHeader.bumpmapScale       = DataParser.ReadFloat( stream );
                     vtfHeader.highResImageFormat = (VTFImageFormat) DataParser.ReadUInt( stream );
                     vtfHeader.mipmapCount        = DataParser.ReadByte( stream );
+                    mipmapCount = vtfHeader.mipmapCount < 1 ? 1 : vtfHeader.mipmapCount;
                     vtfHeader.lowResImageFormat  = (VTFImageFormat) DataParser.ReadUInt( stream );
                     vtfHeader.lowResImageWidth   = DataParser.ReadByte( stream );
                     vtfHeader.lowResImageHeight  = DataParser.ReadByte( stream );
@@ -223,15 +277,27 @@ namespace Chisel.Import.Source.VPKTools
                     if( vtfHeader.highResImageFormat != VTFImageFormat.IMAGE_FORMAT_NONE )
 					{
                         uint mipmapSize = ComputeImageBufferSize(vtfHeader.width, vtfHeader.height, vtfHeader.depth, vtfHeader.highResImageFormat);
+                        var faces = FaceCount(vtfHeader, stream.Length, imageBufferOffset);
 
 						width = vtfHeader.width;
 						height = vtfHeader.height;
+						isHDR = vtfHeader.highResImageFormat == VTFImageFormat.IMAGE_FORMAT_RGBA16161616F;
+						if (headerOnly)
+							return null;
+						// The largest mip comes last, frame after frame and face after face
 						for (int i = 0; i < vtfHeader.frames; i++)
                         {
-                            uint mipmapBufferOffset = mipmapSize * (uint)(vtfHeader.frames - i);
-
-                            stream.Position = stream.Length - mipmapBufferOffset;
-                            frames[i].Pixels = DecompressImage(stream, vtfHeader.width, vtfHeader.height, mipmapSize, vtfHeader.highResImageFormat);
+                            frames[i].Faces = new Color[faces][];
+                            for (int face = 0; face < faces; face++)
+                            {
+                                long mipmapBufferOffset = (long)mipmapSize * (vtfHeader.frames * faces - (i * faces + face));
+                                stream.Position = stream.Length - mipmapBufferOffset;
+                                // Steps of the import batch running, if one is (ImportSteps), as is reading the bytes
+                                // (Texture2DHelpers.ReadImageBytes)
+                                using (ImportSteps.Step("vtf: decoded"))
+                                    frames[i].Faces[face] = DecompressImage(stream, vtfHeader.width, vtfHeader.height, mipmapSize, vtfHeader.highResImageFormat);
+                            }
+                            frames[i].Pixels = frames[i].Faces[0];
 						}
 
 
@@ -252,19 +318,23 @@ namespace Chisel.Import.Source.VPKTools
 							vtfHeader.highResImageFormat == VTFImageFormat.IMAGE_FORMAT_DXT3 ||
 							vtfHeader.highResImageFormat == VTFImageFormat.IMAGE_FORMAT_DXT5)
                         {
-                            for (int f = 0; f < frames.Length; f++)
+                            using (ImportSteps.Step("vtf: alpha looked at"))
                             {
-                                var pixels = frames[f].Pixels;
-                                for (int i = 0; i < pixels.Length; i++)
+                                for (int f = 0; f < frames.Length; f++)
                                 {
-                                    var pixel = pixels[i];
-                                    if (pixel.a != 1.0f)
+                                    var pixels = frames[f].Pixels;
+                                    for (int i = 0; i < pixels.Length; i++)
                                     {
-                                        hasAlpha = true;
-                                        break;
+                                        var pixel = pixels[i];
+                                        if (pixel.a != 1.0f)
+                                        {
+                                            hasAlpha = true;
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            alphaIsOne = !hasAlpha;
                         }
 					} else
                         Debug.LogError( "SourceTexture: Image format given was none" );
@@ -274,6 +344,32 @@ namespace Chisel.Import.Source.VPKTools
                 Debug.LogError( "SourceTexture: Missing VTF data" );
 
             return frames;
+        }
+
+        /// <summary>
+        /// How many images each frame holds. An environment map has one per cube face, and before version 7.5 a seventh,
+        /// a spheremap fallback, unless its first frame is 0xFFFF (VTFLib's rule, which the game's files follow). The
+        /// other count is taken when only that one fits the file exactly.
+        /// </summary>
+        static int FaceCount(VTFHeader header, long fileLength, int imageBufferOffset)
+        {
+            if ((header.flags & VTFImageFlag.TEXTUREFLAGS_ENVMAP) == 0)
+                return 1;
+            var faces = (header.firstFrame != 0xFFFF && header.version < 7.5f) ? 7 : 6;
+            var imageSize = (long)ComputeImageBufferSize(header.width, header.height, header.depth, header.mipmapCount, header.highResImageFormat) * header.frames;
+            var other = 13 - faces;
+            if (imageBufferOffset + imageSize * faces != fileLength && imageBufferOffset + imageSize * other == fileLength)
+                return other;
+            return faces;
+        }
+
+        /// <summary>
+        /// One level's pixels, for <see cref="VtfLevels"/>. The decoder stays private: this only lets a caller that
+        /// has already located a level hand it over, rather than re-deriving where levels live.
+        /// </summary>
+        internal static Color[] DecompressImageForLevels( Stream data, ushort width, ushort height, uint dataSize, VTFImageFormat imageFormat )
+        {
+            return DecompressImage( data, width, height, dataSize, imageFormat );
         }
 
         private static Color[] DecompressImage( Stream data, ushort width, ushort height, uint dataSize, VTFImageFormat imageFormat )
@@ -287,12 +383,14 @@ namespace Chisel.Import.Source.VPKTools
                 case VTFImageFormat.IMAGE_FORMAT_DXT3:  format = Texture2DHelpers.TextureFormat.DXT3; break;
                 case VTFImageFormat.IMAGE_FORMAT_DXT5:  format = Texture2DHelpers.TextureFormat.DXT5; break;
 
+				// As Direct3D 9 samples them: I8 is (I, I, I, 1), A8 (0, 0, 0, A), IA88 (I, I, I, A). A VTF stores no palette,
+				// so P8 can only be read as its indices.
 				case VTFImageFormat.IMAGE_FORMAT_I8:
-				case VTFImageFormat.IMAGE_FORMAT_P8:
-				case VTFImageFormat.IMAGE_FORMAT_A8: format = Texture2DHelpers.TextureFormat.R8; break;
+				case VTFImageFormat.IMAGE_FORMAT_P8: format = Texture2DHelpers.TextureFormat.I8; break;
+				case VTFImageFormat.IMAGE_FORMAT_A8: format = Texture2DHelpers.TextureFormat.A8; break;
+				case VTFImageFormat.IMAGE_FORMAT_IA88: format = Texture2DHelpers.TextureFormat.IA88; break;
 
-				case VTFImageFormat.IMAGE_FORMAT_UV88:
-				case VTFImageFormat.IMAGE_FORMAT_IA88: format = Texture2DHelpers.TextureFormat.RG88; break;
+				case VTFImageFormat.IMAGE_FORMAT_UV88: format = Texture2DHelpers.TextureFormat.RG88; break;
 
 				case VTFImageFormat.IMAGE_FORMAT_BGR888: format = Texture2DHelpers.TextureFormat.BGR888; break;
 				case VTFImageFormat.IMAGE_FORMAT_RGB888: format = Texture2DHelpers.TextureFormat.BGR888; break;
@@ -304,6 +402,7 @@ namespace Chisel.Import.Source.VPKTools
 				case VTFImageFormat.IMAGE_FORMAT_RGBA8888: format = Texture2DHelpers.TextureFormat.BGRA8888; break;
 				case VTFImageFormat.IMAGE_FORMAT_ABGR8888: format = Texture2DHelpers.TextureFormat.BGRA8888; break;
 				case VTFImageFormat.IMAGE_FORMAT_ARGB8888: format = Texture2DHelpers.TextureFormat.BGRA8888; break;
+				case VTFImageFormat.IMAGE_FORMAT_RGBA16161616F: format = Texture2DHelpers.TextureFormat.RGBA16161616F; break;
                 default:
                 {
                     format = Texture2DHelpers.TextureFormat.BGR888;

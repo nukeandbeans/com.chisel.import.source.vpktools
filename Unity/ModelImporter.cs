@@ -1,4 +1,4 @@
-//#define USE_MdlModelComponent 
+﻿//#define USE_MdlModelComponent 
 using System.IO;
 using UnityEditor;
 using UnityEngine;
@@ -6,6 +6,7 @@ using Object = UnityEngine.Object;
 using System.Collections.Generic;
 using System;
 using System.Text;
+using Chisel.Import.Source.VPKTools.Fbx;
 using DebuggerDisplayAttribute = System.Diagnostics.DebuggerDisplayAttribute;
 
 namespace Chisel.Import.Source.VPKTools
@@ -38,13 +39,11 @@ namespace Chisel.Import.Source.VPKTools
 	{
 		public int		   LodIndex;
 		public float       SwitchPoint;
-		public bool		   isDoubleSided;
 		public string	   Name;
 		public SourceModel    Model;
 		public Studioflags Flags;
 		public Renderer	   Renderer;
 		public GameObject  MeshObject;
-		public Animation   Animation;
 		public Mesh		   Mesh;
 
 		public readonly List<Vector3>		Vertices	= new();
@@ -53,8 +52,19 @@ namespace Chisel.Import.Source.VPKTools
 		public readonly List<Vector2>		Uvs			= new();
 		public readonly List<BoneWeight>	BoneWeights = new();
 		public readonly List<MdlMeshEntry>	SubMeshes   = new();
+
+		/// <summary>
+		/// The iris uv of every vertex of an eyeball mesh, and zero everywhere else. See <see cref="EyeProjection"/>:
+		/// it has to travel with the vertex rather than sit on the material, because these meshes are skinned and a
+		/// skinned vertex reaches the shader already posed - object space is no longer the eyeball's.
+		/// </summary>
+		public readonly List<Vector2>		EyeUvs		= new();
+
+		/// <summary>True once any eyeball mesh has contributed a uv, so a model without eyes writes no uv2 at all.</summary>
+		public bool HasEyeUvs;
 		
-		public void GenerateMesh(GameObject parentGameObject, MdlSkeleton skeleton, bool staticPropHack)
+
+		public void GenerateMesh(GameObject parentGameObject, MdlSkeleton skeleton, Matrix4x4 sourceRestPose)
 		{
 			if (string.IsNullOrWhiteSpace(Name))
 				Name = "unnamed mesh";
@@ -77,43 +87,64 @@ namespace Chisel.Import.Source.VPKTools
 				var vertices = Vertices.ToArray();
 				var normals = Normals.ToArray();
 				var tangents = (Tangents.Count != Vertices.Count) ? null : Tangents.ToArray();
-				var transformation = SourceEngineUnits.VmfSourceToUnity;
 
-				if (staticPropHack)
+				// The pose the engine draws this mesh in. Source renders every model as
+				//     animation * poseToBone * vertex
+				// and a model with no skeleton of its own still plays its default sequence on its single bone.
+				// Unity poses a skinned model from its animation by itself, but a single-bone model is imported
+				// as a plain mesh, so that bone's default pose has to go into the vertices here - or the mesh
+				// sits at its reference pose instead of where the level was laid out against it. It is the
+				// identity for every model whose default pose is its reference pose, which is most of them.
+				if (sourceRestPose != Matrix4x4.identity)
 				{
-					transformation = new Matrix4x4(
-							new Vector4( 1, 0, 0, 0),
-							new Vector4( 0, 0,-1, 0),
-							new Vector4( 0, 1, 0, 0),
-							new Vector4( 0, 0, 0, 1)) * transformation;
-					transformation = SourceEngineUnits.InvModelMatrix * transformation;
-				} else
-				{
-					var rotation = Quaternion.identity;
-					rotation.eulerAngles = new Vector3(90, 0, 90);
-					transformation = new Matrix4x4(
-							new Vector4( 0, 0, 1, 0),
-							new Vector4( 1, 0, 0, 0),
-							new Vector4( 0, 1, 0, 0),
-							new Vector4( 0, 0, 0, 1)) *
-							Matrix4x4.Rotate(rotation) *
-							transformation;
-					transformation = SourceEngineUnits.InvModelMatrix * transformation;
+					for (int i = 0; i < vertices.Length; i++)
+						vertices[i] = sourceRestPose.MultiplyPoint3x4(vertices[i]);
+					for (int i = 0; i < normals.Length; i++)
+						normals[i] = sourceRestPose.MultiplyVector(normals[i]);
+					if (tangents != null)
+					{
+						for (int i = 0; i < tangents.Length; i++)
+						{
+							var direction = sourceRestPose.MultiplyVector(new Vector3(tangents[i].x, tangents[i].y, tangents[i].z));
+							tangents[i] = new Vector4(direction.x, direction.y, direction.z, tangents[i].w);
+						}
+					}
 				}
+
+				// ONE basis for every model, skinned or not - and the same one the bones and their
+				// animation go through (ConvertBoneTransform), because a skin only deforms correctly
+				// when its vertices and its bones share a frame.
+				//
+				// The rotation studiomdl compiles into the root bone of a model's animation relative to its reference pose is not
+				// baked into the vertices. In most root-bone animations it is exactly +90 degrees about +Z, but not in all of
+				// them (the rest are 0 or 180 degrees, or genuinely move). The engine renders the animated pose, which is what
+				// the level was laid out against, and once the model file carries its animation Unity poses the root from it, so a
+				// baked rotation would be applied a second time. With a single basis, a model with a skeleton is posed exactly as
+				// Source renders it, whichever kind it is.
+				var transformation = SourceEngineUnits.VmfSourceToUnity;
 
 				for (int i = 0; i < vertices.Length; i++)
 				{
 					vertices[i] = transformation.MultiplyPoint(vertices[i]);
 				}
+				// transformation is a uniform scale times an orthogonal matrix, so it leaves
+				// directions pointing where they were and only rescales them; normalizing
+				// restores exactly the authored direction at unit length, which is what Unity
+				// expects to find in a mesh's normals and tangents.
 				for (int i = 0; i < normals.Length; i++)
-				{ 
-					normals[i] = transformation.MultiplyVector(normals[i]);
+				{
+					normals[i] = transformation.MultiplyVector(normals[i]).normalized;
 				}
 				if (tangents != null)
 				{
 					for (int i = 0; i < tangents.Length; i++)
 					{
-						tangents[i] = transformation.MultiplyVector(tangents[i]);
+						// MultiplyVector takes a Vector3, so a Vector4 argument converts down (dropping w) and the result
+						// converts back with w = 0, both implicitly. w is Source's tangent-space handedness, which Unity's
+						// bitangent needs (cross(normal, tangent.xyz) * tangent.w), so only the direction is carried through
+						// here; w is recovered below, once the triangles exist to derive it from.
+						var direction = transformation.MultiplyVector(tangents[i]).normalized;
+						tangents[i] = new Vector4(direction.x, direction.y, direction.z, tangents[i].w);
 					}
 				}
 
@@ -125,6 +156,9 @@ namespace Chisel.Import.Source.VPKTools
 					boneWeights	 = (skeleton == null || skeleton.Bones.Count == 0 || BoneWeights.Count != Vertices.Count) ? null : BoneWeights.ToArray(),
 					bindposes	 = (skeleton == null || skeleton.Bones.Count == 0 || bindposes == null) ? null : bindposes,
 					uv			 = Uvs.ToArray(),
+					// uv2, because the importer leaves generateSecondaryUV off, so Unity will not overwrite it with
+					// lightmap uvs. A model with no eyeball carries none of this at all.
+					uv2			 = (EyeUvs.Count != Vertices.Count || !HasEyeUvs) ? null : EyeUvs.ToArray(),
 					subMeshCount = SubMeshes.Count,
 					name	     = Name,
 					bounds		 = Model.MDL.ViewBounds
@@ -136,7 +170,35 @@ namespace Chisel.Import.Source.VPKTools
 				}
 
 				if (tangents == null)
+				{
 					Mesh.RecalculateTangents();
+				} else
+				{
+					// Recover the handedness dropped above. Source's own w cannot be
+					// carried across: the conversion mirrors the model (VmfSwizzle has
+					// determinant -1) and VmfFixTexcoord negates v - each of which flips
+					// handedness - and Source's bitangent convention need not match Unity's to
+					// begin with. That is three sign conventions to get right by inspection, and
+					// getting them wrong inverts normal mapping everywhere instead of just at a
+					// seam, which is far harder to notice.
+					// So derive w from the finished mesh instead: Unity's own tangent frame is by
+					// definition the convention its shaders use. Take only its w and keep the
+					// direction studiomdl authored, which carries the model's smoothing that a
+					// per-triangle recalculation does not.
+					Mesh.RecalculateTangents();
+					var generated = Mesh.tangents;
+					for (int i = 0; i < tangents.Length; i++)
+					{
+						var w = (generated[i].w < 0) ? -1 : 1;
+						// A vertex whose uvs are degenerate gets no meaningful frame from either
+						// side; a disagreement about which way u runs means the two frames only
+						// line up with the handedness flipped along with the tangent.
+						if (Vector3.Dot(tangents[i], generated[i]) < 0)
+							w = -w;
+						tangents[i].w = w;
+					}
+					Mesh.tangents = tangents;
+				}
 				Mesh.RecalculateBounds();
 
 				if (skeleton != null && skeleton.Bones.Count > 0)
@@ -147,15 +209,10 @@ namespace Chisel.Import.Source.VPKTools
 					skinnedMeshRenderer.updateWhenOffscreen = true;
 					if ((Model.MDL.Flags & Studioflags.DoNotCastShadows) == Studioflags.DoNotCastShadows)
 						skinnedMeshRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-					else
-					if (isDoubleSided ||
-						(Model.MDL.Flags & Studioflags.TranslucentTwopass) == Studioflags.TranslucentTwopass)
-						skinnedMeshRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.TwoSided;
 
 					// TODO: figure out the root-bones (zombie -> headcrab needs a different rootbone than body? maybe?)
 					//skinnedMeshRenderer.rootBone = skeleton.Bones[0];
 					Renderer = skinnedMeshRenderer;
-					Animation = MeshObject.AddComponent<Animation>();
 				} else
 				{
 					var meshFilter = MeshObject.AddComponent<MeshFilter>();
@@ -163,13 +220,7 @@ namespace Chisel.Import.Source.VPKTools
 					meshFilter.sharedMesh = Mesh;
 					if ((Model.MDL.Flags & Studioflags.DoNotCastShadows) == Studioflags.DoNotCastShadows)
 						meshRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-					else
-					if (isDoubleSided ||
-						(Model.MDL.Flags & Studioflags.TranslucentTwopass) == Studioflags.TranslucentTwopass)
-						meshRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.TwoSided;
 
-					if (MeshObject.GetComponent<MeshCollider>() == null)
-						MeshObject.AddComponent<MeshCollider>();
 					Renderer = meshRenderer;
 				}
 			}
@@ -186,21 +237,15 @@ namespace Chisel.Import.Source.VPKTools
 	{
 		public static GameObject Import(GameResources gameResources, SourceModel model, string outputPath, int skin)
 		{
-			if (skin == 0)
-			{
-				var destinationPath = Path.ChangeExtension(outputPath, ".prefab");
-				var foundAsset = UnityAssets.Load<GameObject>(destinationPath);
-				if (foundAsset != null)
-					return foundAsset;
-			} else
-			{
-				var destinationPath = Path.Combine(Path.GetDirectoryName(outputPath), Path.GetFileNameWithoutExtension(outputPath) + "[0].prefab");
-				var foundAsset = UnityAssets.Load<GameObject>(destinationPath);
-				if (foundAsset != null)
-					return foundAsset;
-			}
+			return SkinOf(Import(gameResources, model, outputPath), skin);
+		}
 
-			var skinnedModels = Import(gameResources, model, outputPath);
+		/// <summary>
+		/// The prefab for one skin, of a model's prefabs (its file's, then its skins' variants): a skin the model does not have
+		/// gives the default skin, as in the game, and one that could not be made the first that was.
+		/// </summary>
+		public static GameObject SkinOf(GameObject[] skinnedModels, int skin)
+		{
 			if (skinnedModels == null || skinnedModels.Length == 0)
 				return null;
 
@@ -219,106 +264,1361 @@ namespace Chisel.Import.Source.VPKTools
 			return prefab;
 		}
 
+		/// <summary>
+		/// Models are written out as FBX and then imported by Unity's own model importer, rather than
+		/// built directly as prefabs.
+		/// <para>
+		/// Going through a model file means Unity builds the LOD group, the avatar and the clips itself,
+		/// from a file that can be reimported, inspected and swapped out - the same as any other model in
+		/// the project - where a prefab would need them assembled by hand as sub-assets.
+		/// </para>
+		/// </summary>
+		public const string kModelExtension = ".fbx";
+
+		/// <summary>
+		/// The versions of what this writes for a model. Bump the one that covers a change to the output,
+		/// and every file it covers rebuilds, in place, on its next import (see
+		/// <see cref="GeneratedAssetVersion"/>):
+		/// <list type="bullet">
+		/// <item><c>ModelVersion</c> - model files: meshes, LODs, the hierarchy, skins and skin variants,
+		/// collision, and the default pose baked into single-bone meshes.</item>
+		/// <item><c>AnimationVersion</c> - animation and what it rests on: MdlAnimationDecoder,
+		/// BuildAnimationTakes, the skeleton, how FbxExporter writes nodes, skins and takes, and
+		/// ConfigureImportedModel. Model files carry skeletons and takes as well, so they record this
+		/// version too. The shared animation files record only this one, which keeps a model-only change
+		/// from exporting them again - they are by far the slowest thing this importer writes.</item>
+		/// </list>
+		/// When unsure which one a change falls under, bump AnimationVersion: it rebuilds both.
+		/// </summary>
+		internal static readonly (string generator, int version) ModelVersion     = ("model", 9);
+		internal static readonly (string generator, int version) AnimationVersion = ("animation", 2);
+
+		/// <summary>
+		/// What every collision node's name starts with. A model file cannot mark a mesh as a collider, so
+		/// <see cref="SourceCollisionPostprocessor"/> recognises the nodes by this.
+		/// </summary>
+		internal const string kCollisionNodePrefix = "#collision ";
+
+		/// <summary>What the names of the prop set's nodes start with (<see cref="ModelCollisionSet.Prop"/>).</summary>
+		internal const string kPropCollisionPrefix = kCollisionNodePrefix + "prop ";
+
+		/// <summary>What the names of the ragdoll set's nodes start with (<see cref="ModelCollisionSet.Ragdoll"/>).</summary>
+		internal const string kRagdollCollisionPrefix = kCollisionNodePrefix + "ragdoll ";
+
+		/// <summary>
+		/// <c>mstudiomesh_t.materialtype</c> for an eyeball, whose <c>materialparam</c> is then the index of the
+		/// <see cref="StudioEyeball"/> it is drawn as. Every other mesh carries 0.
+		/// </summary>
+		internal const int kEyeballMaterialType = 1;
+
+		internal static bool IsCollisionNode(string name)
+		{
+			return name != null && name.StartsWith(kCollisionNodePrefix, StringComparison.Ordinal);
+		}
+
+		/// <summary>Whether the model file this importer imports was written by <see cref="ModelImporter"/>.</summary>
+		internal static bool IsGeneratedModel(AssetImporter importer)
+		{
+			return importer != null && GeneratedAssetVersion.HasGenerator(importer.userData, ModelVersion.generator);
+		}
+
 		public static GameObject[] Import(GameResources gameResources, SourceModel model, string outputPath)
 		{
-			var destinationPath = Path.ChangeExtension(outputPath, ".prefab");
-			var foundAsset = UnityAssets.Load<GameObject>(destinationPath);
-			if (foundAsset != null)
+			return ImportAll(gameResources, new[] { new Request(() => model, outputPath) })[0];
+		}
+
+		/// <summary>A model <see cref="ImportAll"/> is asked for: where it is written, and its files, read when they are
+		/// needed - null when they do not read.</summary>
+		public readonly struct Request
+		{
+			public readonly Func<SourceModel> Read;
+			public readonly string            OutputPath;
+
+			public Request(Func<SourceModel> read, string outputPath)
 			{
-				return new GameObject[1] { foundAsset };
+				Read       = read;
+				OutputPath = outputPath;
+			}
+		}
+
+		/// <summary>
+		/// Imports a model for each request, each as <see cref="Import"/> did one at a time, but together: the materials of all
+		/// of them first, in one MaterialImporter.ImportAll (one refresh for their textures, one for themselves); then every
+		/// model file that has to be written is written with its .meta (ImportOnce's writing) and all of them are imported in
+		/// ONE asset-editing block, where each took a refresh of its own;
+		/// then what follows a model file's import: its skins' variants, all of them saved in one block more
+		/// (<see cref="SaveSkinVariants"/>). The animation a model shares with others is
+		/// written before the block, which a refresh it takes may import a model file early for, as written: one imported
+		/// since is not imported twice.
+		/// <para>
+		/// A model is read where it is needed and let go of again: kept, every model of a map would be in memory at once. One
+		/// whose files do not read comes back null; one current and still as written comes back as it is.
+		/// </para>
+		/// </summary>
+		/// <param name="progress">Told the index of each model it writes and the count, for a progress bar.</param>
+		/// <returns>For each request its prefabs - the model file's, then its skins' variants - or null.</returns>
+		public static GameObject[][] ImportAll(GameResources gameResources, IReadOnlyList<Request> requests, Action<int, int> progress = null)
+		{
+			var batch = ImportSteps.Begin("Source model import");
+			var written = new List<WrittenModel>();
+			try
+			{
+				return ImportAll(gameResources, requests, progress, written);
+			}
+			finally
+			{
+				// Said for a batch: a model imported on its own would say it once each
+				batch.End($"{requests.Count} models, {written.Count} written", requests.Count > 1);
+			}
+		}
+
+		static GameObject[][] ImportAll(GameResources gameResources, IReadOnlyList<Request> requests, Action<int, int> progress, List<WrittenModel> written)
+		{
+			var results = new GameObject[requests.Count][];
+
+			// The materials of every model, together, each model read only for as long as it takes to ask. A model's import
+			// asks for its own again (ImportModelTextures), and finds them current; they are versioned on their own, so a
+			// current model file asks too.
+			PrepareMaterials(gameResources, ReadEach(requests));
+
+			for (int i = 0; i < requests.Count; i++)
+			{
+				progress?.Invoke(i, requests.Count);
+				var outputPath = requests[i].OutputPath;
+				var destinationPath = Path.ChangeExtension(outputPath, kModelExtension);
+				var assetPath = UnityAssets.GetAssetPath(destinationPath);
+				var foundAsset = UnityAssets.Load<GameObject>(destinationPath);
+				SourceModel model;
+				using (Step("reads"))
+					model = requests[i].Read();
+				var current = foundAsset != null && GeneratedAssetVersion.IsCurrent(assetPath, ModelVersion, AnimationVersion);
+				var asWritten = current && ImportedAsWritten(assetPath);
+				if (current && !asWritten && model != null)
+					Debug.Log($"{assetPath}: its import settings were changed after it was written, so it is written again.");
+				if (foundAsset != null && (model == null || asWritten))
+				{
+					// The materials are versioned on their own: an outdated one is rebuilt in place, where the model file's
+					// links still find it, and a missing one is made again.
+					if (model != null)
+						ImportModelTextures(gameResources, model);
+
+					var models = LoadSkinVariants(outputPath, foundAsset);
+					// A model file can be current while the materials it links to are gone - deleted along with the
+					// materials folder, say - and Unity would bring it in without them. A material made again is a new
+					// asset, so the model file is built again, which links the materials anew.
+					if (model == null || !LinksToMissingMaterials(assetPath, models))
+					{
+						// The animation this model shares with others is versioned on its own, so it can be out of
+						// date when the model is not.
+						ImportIncludedAnimations(gameResources, model);
+						results[i] = models;
+						continue;
+					}
+				}
+
+				if (model == null)
+					continue;
+
+				var write = WriteModel(gameResources, model, outputPath);
+				if (write == null)
+					continue;
+				write.Index = i;
+				written.Add(write);
 			}
 
+			// Every model file written with its .meta, imported together
+			var aheads = new List<MetaWritten>();
+			foreach (var write in written)
 			{
-				var skinPath0 = Path.Combine(Path.GetDirectoryName(outputPath), Path.GetFileNameWithoutExtension(outputPath) + "[0].prefab");
-				foundAsset = UnityAssets.Load<GameObject>(skinPath0);
-				if (foundAsset != null)
+				if (write.Meta != null)
+					aheads.Add(write.Meta);
+			}
+			using (Step("import of the written"))
+				ImportWritten(aheads);
+
+			// What every model file imported comes out as, its skins' variants saved together
+			var files = new List<SkinnedFile>();
+			foreach (var write in written)
+			{
+				var imported = UnityAssets.Load<GameObject>(write.DestinationPath);
+				if (imported == null)
 				{
-					List<GameObject> foundAssets = new();
-					int index = 0;
-					do
-					{
-						foundAssets.Add(foundAsset);
-						index++;
-						var skinPathN = Path.Combine(Path.GetDirectoryName(outputPath), Path.GetFileNameWithoutExtension(outputPath) + $"[{index}].prefab");
-						foundAsset = UnityAssets.Load<GameObject>(skinPathN);
-					} while (foundAsset != null);
-					return foundAssets.ToArray();
+					Debug.LogError($"Failed to import the model written to {write.AssetPath}");
+					continue;
+				}
+				files.Add(new SkinnedFile(imported, write.OutputPath, write.Materials, write.Index));
+			}
+			GameObject[][] skinned;
+			using (Step("skins"))
+				skinned = SaveSkinVariants(files);
+			for (int f = 0; f < files.Count; f++)
+				results[files[f].Index] = skinned[f];
+			return results;
+		}
+
+		// Each request's model, read as it is come to: the one before is let go of by then
+		static IEnumerable<SourceModel> ReadEach(IReadOnlyList<Request> requests)
+		{
+			foreach (var request in requests)
+			{
+				SourceModel model;
+				using (Step("reads"))
+					model = request.Read();
+				yield return model;
+			}
+		}
+
+		// Each step of ImportAll timed (ImportSteps)
+		static ImportSteps.Scope Step(string name) => ImportSteps.Step(name);
+
+		static readonly (string generator, int version)[] s_ModelVersions = { ModelVersion, AnimationVersion };
+
+		/// <summary>
+		/// A model file written by <see cref="WriteModel"/>, and what follows its import: what it is checked against, and its
+		/// materials, from which its skins' variants are made.
+		/// </summary>
+		sealed class WrittenModel
+		{
+			internal int Index;
+			internal string OutputPath;
+			internal string DestinationPath;
+			internal string AssetPath;
+			internal MdlModelMaterials Materials;
+			/// <summary>Its .meta, written with it (ImportOnce's writing), for ImportAll to import it with the others; null
+			/// when it was imported already, the slow way.</summary>
+			internal MetaWritten Meta;
+		}
+
+		/// <summary>A model file written with its .meta (<see cref="WriteAhead"/>), for <see cref="ImportWritten"/> to import
+		/// with others: what its import is checked against.</summary>
+		internal sealed class MetaWritten
+		{
+			internal string AssetPath;
+			internal FbxExporter.Result Exported;
+			internal (string generator, int version)[] Versions;
+			internal string UserData;
+			internal string PreviousUserData;
+			/// <summary>Its file and .meta, when their writing was left to <see cref="ImportWritten"/>; null when they are
+			/// written.</summary>
+			internal Texture2DImporter.Unwritten Unwritten;
+
+			/// <summary>Imported since it was written, as written: a refresh in between came across it.</summary>
+			internal bool ImportedSince() =>
+				UserData != PreviousUserData && AssetImporter.GetAtPath(AssetPath) is AssetImporter importer && importer.userData == UserData;
+		}
+
+		/// <summary>
+		/// Writes a model file's .meta as ImportOnce does, without importing it: for <see cref="ImportWritten"/> to import it
+		/// with every other one written so. Null, with nothing written, when there is no template yet or a material is not
+		/// one this writes.
+		/// </summary>
+		internal static MetaWritten WriteAhead(string assetPath, FbxExporter.Result exported, int lodCount, params (string generator, int version)[] versions) =>
+			WriteAhead(assetPath, exported, lodCount, null, versions);
+
+		/// <summary>
+		/// As <see cref="WriteAhead(string, FbxExporter.Result, int, ValueTuple{string, int}[])"/>, with the .meta left to
+		/// <paramref name="unwritten"/>, which holds the file too (FbxExporter.Export): neither is where a refresh in between
+		/// could come across it until <see cref="ImportWritten"/> puts them in place - one that found a .meta without its file
+		/// would delete it. Null, with nothing written or left to write but the file, as WriteAhead.
+		/// </summary>
+		internal static MetaWritten WriteAhead(string assetPath, FbxExporter.Result exported, int lodCount, Texture2DImporter.Unwritten unwritten,
+											   params (string generator, int version)[] versions)
+		{
+			if (!WriteMeta(assetPath, exported, lodCount, versions, out var userData, out var previousUserData, unwritten))
+				return null;
+			return new MetaWritten { AssetPath = assetPath, Exported = exported, Versions = versions, UserData = userData, PreviousUserData = previousUserData,
+									 Unwritten = unwritten };
+		}
+
+		/// <summary>
+		/// Imports model files written ahead (<see cref="WriteAhead"/>) in ONE asset-editing block, where ImportOnce takes a
+		/// refresh each, and puts right what did not import as written, as ImportOnce does. One a refresh in between imported
+		/// already is not imported twice.
+		/// </summary>
+		internal static void ImportWritten(IReadOnlyList<MetaWritten> written)
+		{
+			if (written.Count == 0)
+				return;
+			using (Step("fbx files put in place"))
+			{
+				foreach (var write in written)
+				{
+					write.Unwritten?.WriteAll();
+					write.Unwritten = null;
 				}
 			}
+			AssetDatabase.StartAssetEditing();
+			try
+			{
+				foreach (var write in written)
+				{
+					if (!write.ImportedSince())
+						AssetDatabase.ImportAsset(write.AssetPath, ImportAssetOptions.ForceSynchronousImport);
+				}
+			}
+			finally
+			{
+				AssetDatabase.StopAssetEditing();
+			}
+			foreach (var write in written)
+				RepairModel(write.AssetPath, write.Exported, write.Versions);
+		}
 
+		// Writes a model's file - its hierarchy built, the FBX exported - and its .meta when there is a template for it, for
+		// ImportAll to import with the others; without one it is imported now, the slow way. The animation it shares with
+		// others is written now too, so the model can be let go of. Null when its meshes do not load.
+		static WrittenModel WriteModel(GameResources gameResources, SourceModel model, string outputPath)
+		{
+			var destinationPath = Path.ChangeExtension(outputPath, kModelExtension);
+			var assetPath = UnityAssets.GetAssetPath(destinationPath);
+			MdlModelMaterials modelMaterials;
+			using (Step("materials asked again"))
+				modelMaterials = ImportModelTextures(gameResources, model);
 
-			if (model == null)
-				return null;
-
-			var modelMaterials = ImportModelTextures(gameResources, model);
-
-			//var modelEntries = ImportModelLods(gameResources, model, modelMaterials, out MdlSkeleton skeleton, skin);
-			var modelEntries = ImportModelLods(gameResources, model, out MdlSkeleton skeleton);
+			MdlModelEntry[] modelEntries;
+			MdlSkeleton skeleton;
+			using (Step("meshes"))
+				modelEntries = ImportModelLods(gameResources, model, out skeleton);
 			if (modelEntries == null)
 			{
 				Debug.LogError("Failed to load model");
 				return null;
 			}
 
-			// TODO: do this in a temporary scene so we don't dirty the scene or something?
-			// TODO: ideally we'd be exporting to fbx and importing that instead of a prefab
-
-			string assetPath = UnityAssets.GetAssetPath(destinationPath);
 			PackagePath.EnsureDirectoriesExist(outputPath);
-			GameObject prefabGameObject = new();
 
 			var haveMultipleSkins = modelMaterials.skins != null && modelMaterials.skins.Length > 0;
 			var defaultSkin = (!haveMultipleSkins || modelMaterials.skins[0] == null) ? modelMaterials : modelMaterials.skins[0];
 
-			var skinPath = assetPath;
-			if (haveMultipleSkins)
+			// The hierarchy exists only long enough to be written out. It is built outside any scene
+			// and destroyed below, so nothing is dirtied and nothing survives the import but the file.
+			// The file's text is made on a worker thread, and the file put in place with its .meta when it is imported
+			// (ImportWritten), or now when it is imported the slow way.
+			var unwritten = (ImportOnceEnabled && FbxOffThreadEnabled) ? new Texture2DImporter.Unwritten() : null;
+			var root = new GameObject(model.MDL.Name);
+			var collisionMeshes = new List<Mesh>();
+			FbxExporter.Result exported;
+			int lodCount;
+			try
 			{
-				skinPath = Path.Combine(Path.GetDirectoryName(assetPath), Path.GetFileNameWithoutExtension(assetPath) + "[0].prefab");
-			}
-
-			// prefabs are wack. we need to save prefabs several times to be able to attach the meshes that it uses to it
-			var prefab = PrefabUtility.SaveAsPrefabAsset(prefabGameObject, skinPath);
-			
-			var instantiatedPrefab = PrefabUtility.InstantiatePrefab(prefab) as GameObject;
-			PopulatePrefab(instantiatedPrefab, model, modelEntries, skeleton);
-			foreach (var modelEntry in modelEntries)
-			{
-				if (modelEntry.Mesh != null)
-					AssetDatabase.AddObjectToAsset(modelEntry.Mesh, prefab);
-			}
-			AssetDatabase.SaveAssets();
-
-			SetSkin(instantiatedPrefab, modelEntries, defaultSkin);
-
-			var prefab2 = PrefabUtility.SaveAsPrefabAsset(instantiatedPrefab, skinPath);
-			AssetDatabase.SaveAssets();
-
-			GameObject.DestroyImmediate(prefabGameObject);
-			GameObject.DestroyImmediate(instantiatedPrefab);
-
-			GameObject[] prefabs;
-			if (haveMultipleSkins)
-			{
-				prefabs = new GameObject[modelMaterials.skins.Length];
-				prefabs[0] = prefab2;
-				for (int i = 1; i < modelMaterials.skins.Length; i++)
+				// A model with a skeleton is posed from its animation by Unity itself; one without has its
+				// default pose put into the mesh.
+				Matrix4x4 restPose;
+				using (Step("hierarchy and collision"))
 				{
-					if (modelMaterials.skins[i] == null)
-						continue;
-					var basePrefab = PrefabUtility.InstantiatePrefab(prefab2) as GameObject;
-					SetSkin(basePrefab, modelEntries, modelMaterials.skins[i]);
-					skinPath = Path.Combine(Path.GetDirectoryName(assetPath), Path.GetFileNameWithoutExtension(outputPath) + $"[{i}].prefab");
-					PrefabUtility.SaveAsPrefabAsset(basePrefab, skinPath);
-					GameObject.DestroyImmediate(basePrefab);
-					prefabs[i] = UnityAssets.Load<GameObject>(skinPath);
+					restPose = (skeleton == null) ? DefaultPoseOfSingleBone(gameResources, model) : Matrix4x4.identity;
+					BuildHierarchy(root, model, modelEntries, skeleton, restPose);
+					// One LOD per _LOD name in the file, which is what Unity's importer builds the LODGroup from
+					lodCount = root.TryGetComponent<LODGroup>(out var lodGroup) ? lodGroup.lodCount : 1;
+					SetSkin(root, modelEntries, defaultSkin);
+					BuildCollision(root, model, skeleton, restPose, collisionMeshes);
 				}
-			} else
+				List<FbxAnimationTake> takes;
+				using (Step("animation takes"))
+					takes = BuildAnimationTakes(gameResources, model.MDL, model.MDLEntry, skeleton);
+				using (Step("fbx export"))
+					exported = FbxExporter.Export(destinationPath, root, takes, unwritten);
+			}
+			finally
 			{
-				prefabs = new GameObject[1];
-				prefabs[0] = prefab2;
+				// Nothing owns the meshes - the FBX carries the geometry and Unity builds its own meshes from it - so they
+				// have to be destroyed explicitly or every imported model leaks one per LOD per bodypart.
+				foreach (var modelEntry in modelEntries)
+				{
+					if (modelEntry?.Mesh != null)
+						Object.DestroyImmediate(modelEntry.Mesh);
+				}
+				foreach (var mesh in collisionMeshes)
+					Object.DestroyImmediate(mesh);
+				GameObject.DestroyImmediate(root);
 			}
 
-			return prefabs;
+			MetaWritten meta;
+			using (Step("meta written ahead"))
+				meta = WriteAhead(assetPath, exported, lodCount, unwritten, s_ModelVersions);
+			var write = new WrittenModel
+			{
+				OutputPath      = outputPath,
+				DestinationPath = destinationPath,
+				AssetPath       = assetPath,
+				Materials       = modelMaterials,
+				Meta            = meta,
+			};
+			if (write.Meta == null)
+			{
+				using (Step("imported the slow way"))
+				{
+					unwritten?.WriteAll();
+					AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
+					ConfigureImportedModel(assetPath, exported, ModelVersion, AnimationVersion);
+				}
+			}
+
+			// Whatever animation this model shares with others goes into its own file, once, rather
+			// than being baked into every model that references it.
+			using (Step("shared animations"))
+				ImportIncludedAnimations(gameResources, model);
+			return write;
+		}
+
+		/// <summary>An imported model file whose skins' variants <see cref="SaveSkinVariants"/> saves: where it was written,
+		/// and the materials of its skins.</summary>
+		internal readonly struct SkinnedFile
+		{
+			internal readonly GameObject        Imported;
+			internal readonly string            OutputPath;
+			internal readonly MdlModelMaterials Materials;
+			/// <summary>Which of ImportAll's requests it is for.</summary>
+			internal readonly int               Index;
+
+			internal SkinnedFile(GameObject imported, string outputPath, MdlModelMaterials materials, int index = 0)
+			{
+				Imported   = imported;
+				OutputPath = outputPath;
+				Materials  = materials;
+				Index      = index;
+			}
+		}
+
+		/// <summary>
+		/// The prefabs of model files just imported: each file's, then a variant over it for each further skin - every variant
+		/// of every file saved in ONE asset-editing block, where each SaveAsPrefabAsset was a refresh of its own.
+		/// Inside the block a variant is written, not imported, so each
+		/// is loaded once the block has ended. A skin a variant could not be made for is null.
+		/// </summary>
+		internal static GameObject[][] SaveSkinVariants(IReadOnlyList<SkinnedFile> files)
+		{
+			var results = new GameObject[files.Count][];
+			var saved = new List<(int file, int skin, string assetPath)>();
+			AssetDatabase.StartAssetEditing();
+			try
+			{
+				for (int f = 0; f < files.Count; f++)
+				{
+					var imported = files[f].Imported;
+					var modelMaterials = files[f].Materials;
+					var haveMultipleSkins = modelMaterials?.skins != null && modelMaterials.skins.Length > 0;
+					if (imported == null || !haveMultipleSkins)
+					{
+						results[f] = (imported == null) ? null : new GameObject[1] { imported };
+						continue;
+					}
+					var defaultSkin = (modelMaterials.skins[0] == null) ? modelMaterials : modelMaterials.skins[0];
+
+					// One file, one mesh - the skins differ only in which materials the renderers use, so the
+					// rest become prefab variants over the imported model instead of copies of it.
+					results[f] = new GameObject[modelMaterials.skins.Length];
+					results[f][0] = imported;
+					for (int i = 1; i < modelMaterials.skins.Length; i++)
+					{
+						if (modelMaterials.skins[i] == null)
+							continue;
+
+						var instance = PrefabUtility.InstantiatePrefab(imported) as GameObject;
+						if (instance == null)
+							continue;
+
+						try
+						{
+							ApplySkinVariant(instance, defaultSkin, modelMaterials.skins[i]);
+							var assetPath = UnityAssets.GetAssetPath(SkinVariantPath(files[f].OutputPath, i)).Replace('\\', '/');
+							PrefabUtility.SaveAsPrefabAsset(instance, assetPath);
+							saved.Add((f, i, assetPath));
+						}
+						finally
+						{
+							GameObject.DestroyImmediate(instance);
+						}
+					}
+				}
+			}
+			finally
+			{
+				AssetDatabase.StopAssetEditing();
+			}
+			foreach (var (f, i, assetPath) in saved)
+				results[f][i] = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+			return results;
+		}
+
+		// A skin differs from the default skin only in which material each slot uses, and the
+		// two tables are aligned slot for slot - so a variant is built by swapping one material
+		// for the other wherever it appears, not by finding each renderer by name. Names do not
+		// survive the model file: when a file has a single top-level node, Unity folds that node
+		// into the file's root and renames it after the file.
+		static void ApplySkinVariant(GameObject instance, MdlMaterialTable fromSkin, MdlMaterialTable toSkin)
+		{
+			if (instance == null || fromSkin?.unityMaterials == null || toSkin?.unityMaterials == null)
+				return;
+
+			var replacements = new Dictionary<Material, Material>();
+			var ambiguous    = new HashSet<Material>();
+			var slots        = Mathf.Min(fromSkin.unityMaterials.Length, toSkin.unityMaterials.Length);
+			for (int slot = 0; slot < slots; slot++)
+			{
+				var from = fromSkin.unityMaterials[slot];
+				var to   = toSkin.unityMaterials[slot];
+				if (from == null)
+					continue;
+				if (replacements.TryGetValue(from, out var existing))
+				{
+					// The same default material in two slots that this skin replaces differently
+					// cannot be told apart by material alone. The first slot's replacement wins;
+					// saying so beats a variant that is quietly half right.
+					if (existing != to)
+						ambiguous.Add(from);
+					continue;
+				}
+				replacements.Add(from, to);
+			}
+
+			foreach (var renderer in instance.GetComponentsInChildren<Renderer>(true))
+			{
+				var materials = renderer.sharedMaterials;
+				var changed   = false;
+				for (int i = 0; i < materials.Length; i++)
+				{
+					// A skin slot with no material of its own keeps the default one rather than
+					// rendering with none.
+					if (materials[i] == null || !replacements.TryGetValue(materials[i], out var replacement) || replacement == null)
+						continue;
+					materials[i] = replacement;
+					changed = true;
+				}
+				if (changed)
+					renderer.sharedMaterials = materials;
+			}
+
+			foreach (var material in ambiguous)
+				Debug.LogWarning($"[Chisel] {instance.name}: material '{material.name}' fills more than one slot and this skin " +
+								 "replaces them differently; the variant uses the first slot's replacement for both");
+		}
+
+		/// <summary>
+		/// The plane pair Source projects an eyeball's iris with, resolved once per eyeball into the model's own
+		/// space so it can be evaluated per vertex.
+		/// <para>
+		/// Source rebuilds $IrisU and $IrisV every frame from the eye attachment, which is how an eye tracks what it
+		/// is looking at, and an imported scene has no such runtime. What it does have is the eyeball itself:
+		/// mstudioeyeball_t gives the centre, the up and forward vectors and the radius, in the eye bone's space.
+		/// Resolving them at the bind pose gives the planes for an eye looking straight ahead, which is the pose the
+		/// model was authored in.
+		/// </para>
+		/// <para>
+		/// Everything here stays in Source space, alongside the vertices it is measured against. The conversion to
+		/// Unity swizzles two axes, which flips handedness, so a cross product taken after it would come out
+		/// mirrored; taken before, and with the result being two dot products, the uv is carried through
+		/// unchanged by whatever transform the vertices go on to have.
+		/// </para>
+		/// </summary>
+		public readonly struct EyeProjection
+		{
+			readonly Vector3 origin;
+			readonly Vector3 uAxis;
+			readonly Vector3 vAxis;
+			readonly float   span;      // how much of the eye the iris texture covers, in the model's units
+
+			EyeProjection(Vector3 origin, Vector3 uAxis, Vector3 vAxis, float span)
+			{
+				this.origin = origin;
+				this.uAxis  = uAxis;
+				this.vAxis  = vAxis;
+				this.span   = span;
+			}
+
+			/// <summary>The bind pose of one bone, in the model's space: its own transform and every parent's.</summary>
+			static Matrix4x4 BoneToModel(MDL mdlHeader, int boneIndex)
+			{
+				var matrix = Matrix4x4.identity;
+				if (mdlHeader?.Bones == null)
+					return matrix;
+				// A malformed parent chain must not spin here, and a bone is never its own ancestor in a sane file
+				for (int guard = 0; guard <= mdlHeader.Bones.Length; guard++)
+				{
+					if (boneIndex < 0 || boneIndex >= mdlHeader.Bones.Length)
+						break;
+					var bone = mdlHeader.Bones[boneIndex];
+					matrix = Matrix4x4.TRS(bone.Position, bone.Quaternion, Vector3.one) * matrix;
+					boneIndex = bone.ParentBone;
+				}
+				return matrix;
+			}
+
+			public static EyeProjection Build(MDL mdlHeader, StudioEyeball eyeball)
+			{
+				var boneToModel = BoneToModel(mdlHeader, eyeball.Bone);
+				var origin  = boneToModel.MultiplyPoint3x4(eyeball.Origin);
+				var up      = boneToModel.MultiplyVector(eyeball.Up).normalized;
+				var forward = boneToModel.MultiplyVector(eyeball.Forward).normalized;
+
+				// u runs along the eye's left and v along its up. The engine rewrites $IrisU and $IrisV every frame, so
+				// their shader defaults ([0 1 0 0], [0 0 1 0]) say nothing; what pins the signs down is Valve's own
+				// shader decoding the cornea texture. Its frame is T = cross(up, N), B = cross(N, T), and eye-cornea's
+				// R rises toward the file's right and G toward its top: that reads as a convex dome only if u grows
+				// toward the eye's left and v toward its bottom. In Source's frame - x forward, y left, z up -
+				// cross(up, forward) is exactly that left: cross((0,0,1), (1,0,0)) is (0,1,0). Naming the axes rather
+				// than copying numbers is what makes the projection follow an eye that looks somewhere else.
+				var left = Vector3.Cross(up, forward);
+				if (left.sqrMagnitude < 1e-12f)
+					left = Vector3.Cross(up, Vector3.forward);      // degenerate up/forward: keep a usable pair
+
+				// What the texture spans is the iris, not the eyeball. IrisScale is 1 / the iris size at the end
+				// of the QC's eyeball command, a number independent of the radius.
+				//
+				// Twice the iris size, because this is Source's sphere uv: the cornea's uv spans the iris size
+				// itself and vSphereUv = vCorneaUv * 0.5 + 0.25 (eye_refract_ps2x.fxc).
+				var span = (eyeball.IrisScale > 1e-6f) ? 2.0f / eyeball.IrisScale
+													   : 2.0f * Mathf.Max(eyeball.Radius, 1e-4f);
+				return new EyeProjection(origin, left.normalized, up, span);
+			}
+
+			/// <summary>
+			/// The eye's surface normal at a vertex: straight out from the eyeball's centre. Source computes exactly
+			/// this per vertex - "Normal = (Pos - Eye origin)", eye_refract_vs20.fxc - rather than using the
+			/// mesh's own normal, which keeps the eye reading as a ball when the mesh is a ten-triangle band. Baked
+			/// here it is the same per-vertex value, and a skinned normal rides with the head the way the vertex does.
+			/// </summary>
+			public Vector3 SphereNormal(Vector3 position)
+			{
+				var outward = position - origin;
+				// A vertex AT the centre has no direction of its own; face it the way the eye looks
+				return (outward.sqrMagnitude > 1e-12f) ? outward.normalized : Vector3.Cross(uAxis, vAxis).normalized;
+			}
+
+			/// <summary>
+			/// Where one vertex lands on the iris texture. Source's own relation between the two uvs it uses is
+			/// vSphereUv = vCorneaUv * 0.5 + 0.25 (eye_refract_ps2x.fxc), so the eyeball's full width spanning
+			/// [0,1] here is the sphere uv, and the cornea - a crop of the middle of the same picture - is the
+			/// shader's business to derive from it.
+			/// </summary>
+			public Vector2 Project(Vector3 position)
+			{
+				var offset = position - origin;
+				// v runs UP the eye. Source's own v runs down it - the engine builds $IrisV from the eye's up vector
+				// negated, which is why eye_refract_vs20.fxc recovers "vEyeSocketUpVector" as normalize(-IrisV) - so
+				// that a texture's top row, which is where D3D starts, lands at the top of the eye. A Unity texture
+				// starts at its bottom row, and the flip VmfFixTexcoord applies to an authored uv lands the same
+				// texel here: the iris's painted lid shadow on top, its lit lower half below.
+				return new Vector2(Vector3.Dot(offset, uAxis) / span + 0.5f,
+								   Vector3.Dot(offset, vAxis) / span + 0.5f);
+			}
+		}
+
+		/// <summary>
+		/// Builds the bone hierarchy of a model as Transforms.
+		/// <para>
+		/// Shared by the two kinds of model file Source has: one with a mesh, and one with nothing but
+		/// a skeleton and animation, which is how the game shares a set of animations across every
+		/// character that uses the same rig. Both need the identical skeleton - that is the whole
+		/// basis on which the shared animation applies to the character.
+		/// </para>
+		/// <para>
+		/// Returns null for a model with one bone or none. Source gives every model at least one bone
+		/// whether or not it is skinned, so a single bone means "not really a skeleton".
+		/// </para>
+		/// </summary>
+		public static MdlSkeleton BuildSkeleton(MDL mdlHeader)
+		{
+			if (mdlHeader?.Bones == null || mdlHeader.Bones.Length <= 1)
+				return null;
+
+			var skeleton = new MdlSkeleton();
+			for (int i = 0; i < mdlHeader.Bones.Length; i++)
+			{
+				var bone = mdlHeader.Bones[i];
+				if (string.IsNullOrWhiteSpace(bone.Name))
+					bone.Name = (i == 0) ? "Root" : "Bone";
+
+				var boneObject = new GameObject(bone.Name);
+				// Kept inactive until it has been placed, so nothing observes a bone at the origin.
+				boneObject.SetActive(false);
+				skeleton.Bones.Add(boneObject.transform);
+			}
+
+			for (int i = 0; i < mdlHeader.Bones.Length; i++)
+			{
+				var bone = mdlHeader.Bones[i];
+				var parentIndex = bone.ParentBone;
+				if (parentIndex >= 0 && parentIndex < mdlHeader.Bones.Length)
+					skeleton.Bones[i].SetParent(skeleton.Bones[parentIndex], true);
+
+				ConvertBoneTransform(bone.Position, bone.Quaternion,
+									 out var translation, out var rotation, out var scale);
+
+				skeleton.Bones[i].SetLocalPositionAndRotation(translation, rotation);
+				skeleton.Bones[i].localScale = scale;
+				skeleton.Bones[i].gameObject.SetActive(true);
+			}
+			return skeleton;
+		}
+
+		/// <summary>
+		/// Converts one bone transform out of Source's coordinate system.
+		/// <para>
+		/// Shared by the skeleton and by the animation on purpose. The animation has to land on
+		/// exactly the pose the bind skeleton was built from - frame 0 of a non-delta animation IS
+		/// the bind pose, because Source stores those frames as offsets from it - so the two must go
+		/// through the same conversion or every animation starts by snapping the model into a
+		/// slightly different shape.
+		/// </para>
+		/// </summary>
+		public static void ConvertBoneTransform(Vector3 sourcePosition, Quaternion sourceRotation,
+												out Vector3 position, out Quaternion rotation, out Vector3 scale)
+		{
+			// A bone transform is local - it maps its own space into its parent's - so converting it
+			// between coordinate systems is a similarity transform, S * m * inverse(S), not S * m.
+			// Leaving the inverse out would leave S itself in the result: a mirrored, shrunken scale on
+			// every bone, compounding down the hierarchy. Bindposes derived from the same transforms
+			// hide that in a prefab; a model file, from which Unity rebuilds the skin, does not.
+			position = SourceEngineUnits.VmfSourceToUnity.MultiplyPoint(sourcePosition);
+
+			// S is an axis swizzle times a uniform scale. The scale cancels against its own inverse,
+			// so all that is left is the swizzle conjugating the rotation - and W * R * W has
+			// determinant +1, an actual rotation, because the swizzle's own -1 appears twice.
+			var swizzle = SourceEngineUnits.VmfSwizzle;
+			rotation = (swizzle * Matrix4x4.Rotate(sourceRotation) * swizzle).rotation;
+
+			// Source has no per-bone scale, and the similarity transform leaves none over.
+			scale = Vector3.one;
+		}
+
+		/// <summary>
+		/// Decodes the model's animations and samples them into the dense per-frame form the FBX
+		/// exporter writes.
+		/// </summary>
+		static List<FbxAnimationTake> BuildAnimationTakes(GameResources gameResources, MDL header,
+														  GameEntry mdlEntry, MdlSkeleton skeleton)
+		{
+			if (!ImportAnimations || gameResources == null || header == null || mdlEntry == null ||
+				skeleton == null || skeleton.Bones.Count == 0)
+				return null;
+
+			if (header.LocalAnimationDescriptions == null || header.LocalAnimationDescriptions.Length == 0)
+				return null;
+
+			// The decoder walks the file by offset, so it needs the bytes rather than the parsed
+			// structures. They are read here and dropped when this returns, instead of being held on
+			// the model for the whole import.
+			var mdlBytes = gameResources.LoadFileAsBytes(mdlEntry);
+			if (mdlBytes == null)
+				return null;
+
+			// Most animation is inside the .mdl, but a model can keep the rest in a companion .ani
+			// that it names.
+			byte[] aniBytes = null;
+			if (!string.IsNullOrEmpty(header.AnimblocksName))
+			{
+				aniBytes = gameResources.LoadFileAsBytes(header.AnimblocksName);
+				if (aniBytes == null)
+					Debug.LogWarning($"[Chisel] {header.Name}: animation file '{header.AnimblocksName}' is missing, " +
+									 "so the animations stored in it were skipped");
+			}
+
+			var decoded = MdlAnimationDecoder.Decode(header, mdlBytes, aniBytes);
+			if (decoded.Count == 0)
+				return null;
+
+			var sequenceNames = BuildSequenceNameTable(header);
+
+			var takes = new List<FbxAnimationTake>(decoded.Count);
+			foreach (var animation in decoded)
+			{
+				var take = new FbxAnimationTake
+				{
+					Name       = sequenceNames.TryGetValue(animation.Index, out var label) ? label : animation.Name,
+					FrameRate  = animation.FrameRate,
+					FrameCount = animation.FrameCount,
+					Looping    = animation.Looping
+				};
+
+				foreach (var channel in animation.Channels)
+				{
+					if (channel.BoneIndex < 0 || channel.BoneIndex >= skeleton.Bones.Count)
+						continue;
+
+					var positions = new Vector3[animation.FrameCount];
+					var rotations = new Quaternion[animation.FrameCount];
+					for (int frame = 0; frame < animation.FrameCount; frame++)
+					{
+						ConvertBoneTransform(channel.Positions[frame], channel.Rotations[frame],
+											 out positions[frame], out rotations[frame], out _);
+					}
+
+					take.Nodes.Add(new FbxAnimationCurveSet
+					{
+						Node      = skeleton.Bones[channel.BoneIndex],
+						Positions = positions,
+						Rotations = rotations
+					});
+				}
+
+				if (take.Nodes.Count > 0)
+					takes.Add(take);
+			}
+			return takes;
+		}
+
+		/// <summary>
+		/// Maps each animation to the name of the first sequence that plays it.
+		/// <para>
+		/// Sequences are what the game and the level files refer to ("idle01", "walk_all"); the
+		/// animations underneath them are named after whatever file they were compiled from. Several
+		/// sequences can share one animation, so this takes the first and leaves the rest - the data
+		/// is exported once either way.
+		/// </para>
+		/// </summary>
+		static Dictionary<int, string> BuildSequenceNameTable(MDL header)
+		{
+			var names = new Dictionary<int, string>();
+			if (header.LocalSequences == null)
+				return names;
+
+			foreach (var sequence in header.LocalSequences)
+			{
+				if (sequence?.anim == null || string.IsNullOrEmpty(sequence.label))
+					continue;
+				if (sequence.anim.GetLength(0) == 0 || sequence.anim.GetLength(1) == 0)
+					continue;
+
+				var animationIndex = sequence.anim[0, 0];
+				if (!names.ContainsKey(animationIndex))
+					names.Add(animationIndex, sequence.label);
+			}
+			return names;
+		}
+
+		/// <summary>
+		/// Imports the animation-only models a model shares its animation with, as FBX files holding
+		/// a skeleton and takes but no geometry.
+		/// <para>
+		/// Source's <c>$includemodel</c> points a character at a separate model file that contains
+		/// nothing but sequences, so that every character on the same rig plays from one set, and these
+		/// are the large ones. Exporting them once, rather than baking them into every character that
+		/// uses them, keeps the clip count down.
+		/// </para>
+		/// <para>
+		/// The skeletons match - every bone an animation model uses exists in the models that include
+		/// it - which is what lets Unity play a clip from one of these files on a character imported
+		/// from another.
+		/// </para>
+		/// </summary>
+		static void ImportIncludedAnimations(GameResources gameResources, SourceModel model)
+		{
+			if (!ImportAnimations || model?.MDL?.IncludeModels == null)
+				return;
+
+			foreach (var include in model.MDL.IncludeModels)
+			{
+				// header is null when the referenced file is not shipped, which does happen.
+				if (include?.header == null || string.IsNullOrEmpty(include.name))
+					continue;
+
+				try
+				{
+					ImportAnimationOnlyModel(gameResources, include.header, include.name);
+				}
+				catch (Exception exception)
+				{
+					Debug.LogError($"[Chisel] failed to import shared animations from '{include.name}': {exception.Message}");
+				}
+			}
+		}
+
+		/// <summary>
+		/// Writes a model that has a skeleton and animation but no mesh out as an FBX, unless the file
+		/// already there is current, and returns its asset path - or null when there is nothing to write.
+		/// </summary>
+		public static string ImportAnimationOnlyModel(GameResources gameResources, MDL header, string entryName)
+		{
+			if (gameResources == null || header == null)
+				return null;
+
+			var entry = gameResources.GetEntry(entryName);
+			if (entry == null)
+				return null;
+
+			// Written under import/animations rather than next to the models: these are the slowest
+			// files this importer produces and they are shared between characters, so deleting the
+			// models to re-import them should not drag the animation along with it.
+			var outputPath      = PackagePath.GetOutputPath(PackagePath.GetAnimationEntryName(entry.keyname));
+			var destinationPath = Path.ChangeExtension(outputPath, kModelExtension);
+			var assetPath       = UnityAssets.GetAssetPath(destinationPath);
+
+			// Asked of the importer rather than by loading the file: every model that includes this
+			// animation asks, on every import, and these files run to tens of megabytes.
+			if (GeneratedAssetVersion.IsCurrent(assetPath, AnimationVersion) && ImportedAsWritten(assetPath))
+				return assetPath;
+
+			var skeleton = BuildSkeleton(header);
+			if (skeleton == null)
+				return null;
+
+			PackagePath.EnsureDirectoriesExist(outputPath);
+
+			var root = new GameObject(string.IsNullOrEmpty(header.Name) ? entryName : header.Name);
+			FbxExporter.Result exported;
+			try
+			{
+				foreach (var bone in skeleton.Bones)
+				{
+					if (bone.parent == null)
+						bone.SetParent(root.transform, true);
+				}
+
+				var takes = BuildAnimationTakes(gameResources, header, entry, skeleton);
+				if (takes == null || takes.Count == 0)
+					return null;
+
+				exported = FbxExporter.Export(destinationPath, root, takes);
+			}
+			finally
+			{
+				GameObject.DestroyImmediate(root);
+			}
+
+			if (!ImportOnce(assetPath, exported, 1, AnimationVersion))
+			{
+				AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
+				ConfigureImportedModel(assetPath, exported, AnimationVersion);
+			}
+
+			if (AssetDatabase.GetMainAssetTypeAtPath(assetPath) == null)
+			{
+				Debug.LogError($"[Chisel] failed to import the shared animations written to {assetPath}");
+				return null;
+			}
+			return assetPath;
+		}
+
+		/// <summary>
+		/// The transform the engine applies to a single-bone model's vertices when it draws it: the first
+		/// frame of the default sequence on bone 0, relative to that bone's reference pose, in Source's own
+		/// coordinates. The identity when the model has no animation, or its default pose is its reference.
+		/// </summary>
+		public static Matrix4x4 DefaultPoseOfSingleBone(GameResources gameResources, SourceModel model)
+		{
+			var header = model?.MDL;
+			if (gameResources == null || model.MDLEntry == null || header?.Bones == null ||
+				header.Bones.Length == 0 || header.Bones[0].ParentBone >= 0)
+				return Matrix4x4.identity;
+			if (header.LocalAnimationDescriptions == null || header.LocalAnimationDescriptions.Length == 0)
+				return Matrix4x4.identity;
+
+			// The sequence the engine plays when nothing names another one is the first.
+			var animationIndex = 0;
+			var sequences = header.LocalSequences;
+			if (sequences != null && sequences.Length > 0 && sequences[0]?.anim != null &&
+				sequences[0].anim.GetLength(0) > 0 && sequences[0].anim.GetLength(1) > 0)
+				animationIndex = sequences[0].anim[0, 0];
+
+			var mdlBytes = gameResources.LoadFileAsBytes(model.MDLEntry);
+			if (mdlBytes == null)
+				return Matrix4x4.identity;
+			var aniBytes = string.IsNullOrEmpty(header.AnimblocksName) ? null : gameResources.LoadFileAsBytes(header.AnimblocksName);
+
+			foreach (var animation in MdlAnimationDecoder.Decode(header, mdlBytes, aniBytes))
+			{
+				if (animation.Index != animationIndex)
+					continue;
+				foreach (var channel in animation.Channels)
+				{
+					if (channel.BoneIndex != 0 || channel.Positions == null || channel.Positions.Length == 0)
+						continue;
+					var bone = header.Bones[0];
+					return Matrix4x4.TRS(channel.Positions[0], channel.Rotations[0], Vector3.one) *
+						Matrix4x4.TRS(bone.Position, bone.Quaternion, Vector3.one).inverse;
+				}
+			}
+			return Matrix4x4.identity;
+		}
+
+		static string SkinVariantPath(string outputPath, int skin)
+		{
+			return Path.Combine(Path.GetDirectoryName(outputPath),
+								Path.GetFileNameWithoutExtension(outputPath) + $"[{skin}].prefab");
+		}
+
+		static GameObject[] LoadSkinVariants(string outputPath, GameObject imported)
+		{
+			var results = new List<GameObject> { imported };
+			for (int i = 1; ; i++)
+			{
+				var variant = UnityAssets.Load<GameObject>(SkinVariantPath(outputPath, i));
+				if (variant == null)
+					break;
+				results.Add(variant);
+			}
+			return results.ToArray();
+		}
+
+		const string kMaterialSlotPath = "m_Materials.Array.data[";
+
+		/// <summary>
+		/// Whether a model file, or one of its skin variants, links to a material asset that no longer exists. Every link
+		/// this importer makes names a material it has just imported - the model file's remaps
+		/// (<see cref="ConfigureImportedModel"/>) and the slots a skin variant overrides - so a link that comes back empty
+		/// points at an asset that was deleted.
+		/// </summary>
+		/// <param name="models">The model file's prefab and its skin variants (<see cref="LoadSkinVariants"/>)</param>
+		internal static bool LinksToMissingMaterials(string assetPath, GameObject[] models)
+		{
+			if (AssetImporter.GetAtPath(assetPath) is UnityEditor.ModelImporter importer)
+			{
+				foreach (var link in importer.GetExternalObjectMap())
+				{
+					if (link.Key.type == typeof(Material) && link.Value == null)
+						return true;
+				}
+			}
+
+			if (models == null)
+				return false;
+			for (int i = 1; i < models.Length; i++)
+			{
+				var modifications = models[i] != null ? PrefabUtility.GetPropertyModifications(models[i]) : null;
+				if (modifications == null)
+					continue;
+				foreach (var modification in modifications)
+				{
+					if (modification.propertyPath.StartsWith(kMaterialSlotPath, StringComparison.Ordinal) &&
+						modification.objectReference == null)
+						return true;
+				}
+			}
+			return false;
+		}
+
+		/// <summary>
+		/// Off takes every model file the slow way again - imported with Unity's defaults, then configured
+		/// (<see cref="ConfigureImportedModel"/>), two imports - which is what <see cref="ImportOnce"/> is compared against.
+		/// </summary>
+		public static bool ImportOnceEnabled = true;
+
+		/// <summary>
+		/// A map's model files have their text made on worker threads while the next models are read and built, and are put in
+		/// place with their .metas when they are imported together (FbxExporter.Export's unwritten, ImportWritten). Off, each
+		/// is written as it is exported, on the main thread.
+		/// </summary>
+		internal static bool FbxOffThreadEnabled = true;
+
+		// Said once per editor session, however many models it applies to
+		static bool s_SaidRepaired;
+
+		/// <summary>
+		/// Imports a model file that was just written ONCE, configured as <see cref="ConfigureImportedModel"/> leaves it,
+		/// and returns whether it did.
+		/// <para>
+		/// The slow way takes two imports, each its own refresh, and an import of a model is the file read and its meshes
+		/// built: Unity's defaults first, then the configuration's SaveAndReimport.
+		/// Here the .meta goes down first: a template Unity wrote for another generated model (all of them are one shape
+		/// but for seven fields, see <see cref="GeneratedMeta.ModelFields"/>), with this model's GUID, stamp, material
+		/// remaps, LOD transitions and rig in it, so the one import is the last one.
+		/// </para>
+		/// <para>
+		/// False, with nothing written, when there is no template yet or a material is not an asset of its own: the slow
+		/// way does it. An import that did not come out as written is put right through the importer, and said once.
+		/// </para>
+		/// </summary>
+		internal static bool ImportOnce(string assetPath, FbxExporter.Result exported, int lodCount, params (string generator, int version)[] versions)
+		{
+			if (!WriteMeta(assetPath, exported, lodCount, versions, out _, out _))
+				return false;
+			AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
+			RepairModel(assetPath, exported, versions);
+			return true;
+		}
+
+		/// <summary>
+		/// ImportOnce's writing: the .meta of a model file just written, from a template Unity wrote for another generated
+		/// model, with this one's GUID, stamp, material remaps, LOD transitions and rig in it - the userData written, and what
+		/// the importer held before (null for a new file). False, with nothing written, when there is no template yet or a
+		/// material is not one this writes; the slow way then takes the file.
+		/// </summary>
+		static bool WriteMeta(string assetPath, FbxExporter.Result exported, int lodCount, (string generator, int version)[] versions,
+							  out string userData, out string previousUserData, Texture2DImporter.Unwritten unwritten = null)
+		{
+			userData = previousUserData = null;
+			if (!ImportOnceEnabled || exported == null)
+				return false;
+			var template = GeneratedMeta.Template(GeneratedMeta.Kind.Model);
+			if (template == null)
+				return false;
+
+			// As AddRemap leaves them: each name onto its material, the last one written under a name winning
+			var materials = new Dictionary<string, string>();
+			for (int i = 0; exported.MaterialNames != null && i < exported.MaterialNames.Length; i++)
+			{
+				var material = (exported.Materials != null && i < exported.Materials.Length) ? exported.Materials[i] : null;
+				if (material == null)
+					continue;
+				if (!AssetDatabase.TryGetGUIDAndLocalFileIdentifier(material, out string guid, out long fileId) || fileId != kMaterialFileId)
+					return false;
+				materials[exported.MaterialNames[i]] = guid;
+			}
+			var remaps = new List<(string name, string guid)>(materials.Count);
+			foreach (var pair in materials)
+				remaps.Add((pair.Key, pair.Value));
+			var settings = new GeneratedMeta.ModelSettings
+			{
+				materials       = remaps,
+				lodCount        = lodCount,
+				rigged          = exported.BoneCount > 0 || exported.TakeCount > 0,
+				importAnimation = exported.TakeCount > 0,
+			};
+			var existing = AssetImporter.GetAtPath(assetPath);
+			var stamp = GeneratedAssetVersion.Stamp(existing?.userData, versions);
+			var meta = GeneratedMeta.FillModel(template, GeneratedMeta.GuidFor(assetPath), stamp, settings);
+			if (meta == null)
+				return false;
+
+			if (unwritten != null)
+				unwritten.Meta(assetPath, meta);
+			else
+				GeneratedMeta.Write(assetPath, meta);
+			userData = stamp;
+			previousUserData = existing?.userData;
+			return true;
+		}
+
+		// A material asset's main object, which is what a remap names
+		const long kMaterialFileId = 2100000;
+
+		// The LOD transitions: ModelImporter has no property for them, only the serialized field its inspector edits
+		static SerializedProperty LodScreenPercentages(SerializedObject importer) => importer.FindProperty("m_LODScreenPercentages");
+
+		// The import came out as the .meta said, or is made to, through the importer. The LOD transitions are held to the
+		// LODGroup Unity built from the file's _LOD names, not to the count they were written for.
+		static void RepairModel(string assetPath, FbxExporter.Result exported, (string generator, int version)[] versions)
+		{
+			if (AssetImporter.GetAtPath(assetPath) is not UnityEditor.ModelImporter importer)
+				return;
+			var model = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+			var lodCount = (model != null && model.TryGetComponent<LODGroup>(out var lodGroup)) ? lodGroup.lodCount : 1;
+			if (IsConfiguredAsWritten(importer, exported, lodCount) && GeneratedAssetVersion.IsCurrentUserData(importer.userData, versions))
+				return;
+
+			if (!s_SaidRepaired)
+			{
+				s_SaidRepaired = true;
+				Debug.LogWarning($"{assetPath}: the import did not come out as the .meta written for it said, so it was configured " +
+								 "with an import of its own. Every model written this way takes two imports instead of one until " +
+								 "this is looked into.");
+			}
+			var serialized = new SerializedObject(importer);
+			var transitions = LodScreenPercentages(serialized);
+			var expected = (lodCount > 1) ? lodCount : 0;
+			if (transitions != null && transitions.arraySize != expected)
+			{
+				transitions.arraySize = expected;
+				for (int i = 0; i < expected; i++)
+					transitions.GetArrayElementAtIndex(i).floatValue = GeneratedMeta.DefaultLodTransition(i, expected);
+				serialized.ApplyModifiedPropertiesWithoutUndo();
+			}
+			ConfigureImportedModel(assetPath, exported, versions);
+		}
+
+		/// <summary>
+		/// Whether a model file's importer is set as <see cref="ConfigureImportedModel"/> sets it for this export: the
+		/// settings every model gets (<see cref="ImportedAsWritten"/>), its rig, its remaps and its LOD transitions.
+		/// </summary>
+		internal static bool IsConfiguredAsWritten(UnityEditor.ModelImporter importer, FbxExporter.Result exported, int lodCount)
+		{
+			if (!HasTheFixedSettings(importer))
+				return false;
+			var rigged = exported.BoneCount > 0 || exported.TakeCount > 0;
+			if (importer.animationType != (rigged ? ModelImporterAnimationType.Generic : ModelImporterAnimationType.None) ||
+				importer.importAnimation != (exported.TakeCount > 0) ||
+				(rigged && importer.avatarSetup != ModelImporterAvatarSetup.CreateFromThisModel))
+				return false;
+			var transitions = LodScreenPercentages(new SerializedObject(importer));
+			if (transitions == null || transitions.arraySize != ((lodCount > 1) ? lodCount : 0))
+				return false;
+			var remaps = importer.GetExternalObjectMap();
+			for (int i = 0; exported.MaterialNames != null && i < exported.MaterialNames.Length; i++)
+			{
+				var material = (exported.Materials != null && i < exported.Materials.Length) ? exported.Materials[i] : null;
+				if (material == null)
+					continue;
+				if (!remaps.TryGetValue(new AssetImporter.SourceAssetIdentifier(typeof(Material), exported.MaterialNames[i]), out var target) ||
+					target != material)
+					return false;
+			}
+			return true;
+		}
+
+		/// <summary>
+		/// Whether a model file this importer wrote still has the import settings every model of it gets
+		/// (<see cref="ConfigureImportedModel"/>). A stamp says which code wrote a model, not that nothing changed its
+		/// settings since: one changed by hand, or by a script fixing models up, would stay that way under a current
+		/// stamp for good. So a model reused with them changed is written again, at its import (as
+		/// Texture2DImporter.ImportedAsWritten does for a texture).
+		/// </summary>
+		internal static bool ImportedAsWritten(string assetPath)
+		{
+			return AssetImporter.GetAtPath(assetPath) is UnityEditor.ModelImporter importer && HasTheFixedSettings(importer);
+		}
+
+		static bool HasTheFixedSettings(UnityEditor.ModelImporter importer)
+		{
+			return importer.importNormals == ModelImporterNormals.Import && importer.importTangents == ModelImporterTangents.Import &&
+				   !importer.importBlendShapes && !importer.importVisibility && !importer.importCameras && !importer.importLights &&
+				   importer.useFileScale && importer.materialImportMode == ModelImporterMaterialImportMode.ImportStandard;
+		}
+
+		/// <summary>
+		/// Points Unity's model importer at the materials this importer already created, and tells it
+		/// what the file does and does not contain.
+		/// </summary>
+		internal static void ConfigureImportedModel(string assetPath, FbxExporter.Result exported, params (string generator, int version)[] versions)
+		{
+			if (AssetImporter.GetAtPath(assetPath) is not UnityEditor.ModelImporter importer)
+				return;
+
+			// The normals and tangents in the file are the ones studiomdl authored, carrying the
+			// model's own smoothing, which letting Unity recalculate them throws away.
+			importer.importNormals  = ModelImporterNormals.Import;
+			importer.importTangents = ModelImporterTangents.Import;
+
+			importer.importBlendShapes = false;
+			importer.importVisibility  = false;
+			importer.importCameras     = false;
+			importer.importLights      = false;
+			importer.useFileScale      = true;
+
+			// Materials are already assets in their own right, imported from the VMTs, so each name
+			// in the file is remapped onto the one it came from. Remapping - not the long deprecated
+			// "external materials" location - is what Unity supports for this now: the importer keeps
+			// its default location and every name we remap resolves to our asset instead of to a new
+			// empty material embedded in the model.
+			importer.materialImportMode = ModelImporterMaterialImportMode.ImportStandard;
+			// The file being configured is the one just written, so the links are exactly its materials: one left from an
+			// earlier file, whose material may be gone since, would have the model rebuilt on every import
+			// (LinksToMissingMaterials).
+			foreach (var link in importer.GetExternalObjectMap())
+			{
+				if (link.Key.type == typeof(Material))
+					importer.RemoveRemap(link.Key);
+			}
+			if (exported?.MaterialNames != null)
+			{
+				for (int i = 0; i < exported.MaterialNames.Length; i++)
+				{
+					var material = (exported.Materials != null && i < exported.Materials.Length) ? exported.Materials[i] : null;
+					if (material == null)
+						continue;
+					importer.AddRemap(new AssetImporter.SourceAssetIdentifier(typeof(Material), exported.MaterialNames[i]), material);
+				}
+			}
+
+			var hasSkeleton = (exported != null && exported.BoneCount > 0);
+			var hasTakes    = (exported != null && exported.TakeCount > 0);
+
+			// Animation needs a rig type to bind to: leaving this at None imports the file with no
+			// clips at all, however much animation is in it.
+			importer.animationType   = (hasSkeleton || hasTakes) ? ModelImporterAnimationType.Generic
+																 : ModelImporterAnimationType.None;
+			importer.importAnimation = hasTakes;
+
+			// Generic on its own still leaves avatarSetup at NoAvatar, so the model imports without
+			// one. An Avatar is what lets a clip from one file play on a rig from another, which is
+			// the entire point of exporting the shared animation separately.
+			if (hasSkeleton || hasTakes)
+				importer.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
+
+			// What was just written is what the current code produces.
+			importer.userData = GeneratedAssetVersion.Stamp(importer.userData, versions);
+
+			importer.SaveAndReimport();
+		}
+
+		/// <summary>
+		/// Adds the model's collision to the hierarchy: one mesh node per convex piece, which
+		/// <see cref="SourceCollisionPostprocessor"/> turns into a collider once Unity has imported the file.
+		/// <para>
+		/// The game uses a model's collision in one of two ways, and which one depends on the entity rather than the
+		/// model (see <see cref="ModelCollision"/>), so the model gets both:
+		/// </para>
+		/// <list type="bullet">
+		/// <item>The prop set: the first solid, placed at the entity's origin and angles just as it is stored. The game
+		/// applies no bone to it, whatever space studiomdl compiled it in (PhysModelCreate parses solid 0), so it goes
+		/// under the root, without the default pose single-bone render meshes are given.</item>
+		/// <item>The ragdoll set: every solid named after a bone, in that bone's space, moving with it as it animates.
+		/// RagdollAddSolid, and CreatePhysicsFollower for a dynamic prop's bone followers, both find the bone by the
+		/// solid's name, and place a solid named after no bone nowhere.</item>
+		/// </list>
+		/// </summary>
+		static void BuildCollision(GameObject root, SourceModel model, MdlSkeleton skeleton, Matrix4x4 restPose, List<Mesh> meshes)
+		{
+			var solids = model?.PHY?.Solids;
+			if (solids == null || solids.Count == 0)
+				return;
+
+			AddSolid(kPropCollisionPrefix, 0, root.transform, Matrix4x4.identity);
+
+			var bones = model.MDL.Bones;
+			for (int s = 0; s < solids.Count; s++)
+			{
+				var bone = FindBone(solids[s].Name);
+				if (bone < 0)
+				{
+					// studiomdl names a solid it compiles into a bone's space after that bone.
+					if (solids[s].Pieces.Count > 0 && solids[s].Pieces[0].BoneReference != 0)
+						Debug.LogWarning($"[Chisel] {model.MDL.Name}: collision solid '{solids[s].Name}' is in a bone's space but not " +
+										 "named after a bone, so the game could not place it on one either");
+					continue;
+				}
+
+				if (skeleton != null)
+					AddSolid(kRagdollCollisionPrefix, s, skeleton.Bones[bone], Matrix4x4.identity);
+				else
+					// A model with a single bone is imported without it, so the bone's pose goes into the vertices the
+					// way it goes into the render mesh: the default pose, applied to the bone's reference.
+					AddSolid(kRagdollCollisionPrefix, s, root.transform,
+							 restPose * Matrix4x4.TRS(bones[bone].Position, bones[bone].Quaternion, Vector3.one));
+			}
+
+			void AddSolid(string prefix, int s, Transform parent, Matrix4x4 sourceToNode)
+			{
+				var pieces = solids[s].Pieces;
+				for (int p = 0; p < pieces.Count; p++)
+				{
+					var piece    = pieces[p];
+					var vertices = new Vector3[piece.Vertices.Length];
+					for (int i = 0; i < vertices.Length; i++)
+						vertices[i] = SourceEngineUnits.VmfSourceToUnity.MultiplyPoint(sourceToNode.MultiplyPoint3x4(piece.Vertices[i]));
+
+					// IVP winds its triangles outward by the right-hand rule. The conversion into Unity mirrors - its
+					// swizzle has determinant -1 - which turns them inward, so each triangle is wound back.
+					var triangles = new int[piece.Triangles.Length];
+					for (int i = 0; i + 2 < triangles.Length; i += 3)
+					{
+						triangles[i]     = piece.Triangles[i];
+						triangles[i + 1] = piece.Triangles[i + 2];
+						triangles[i + 2] = piece.Triangles[i + 1];
+					}
+
+					var name = $"{prefix}{s}.{p}";
+					var mesh = new Mesh { name = name, vertices = vertices, triangles = triangles };
+					meshes.Add(mesh);
+
+					var node = new GameObject(name);
+					node.transform.SetParent(parent, false);
+					node.AddComponent<MeshFilter>().sharedMesh = mesh;
+				}
+			}
+
+			// Studio_BoneIndexByName, which the game finds a solid's bone with, compares names with Q_stricmp.
+			int FindBone(string name)
+			{
+				if (bones == null || string.IsNullOrEmpty(name))
+					return -1;
+				for (int i = 0; i < bones.Length; i++)
+				{
+					if (string.Equals(bones[i].Name, name, StringComparison.OrdinalIgnoreCase))
+						return i;
+				}
+				return -1;
+			}
 		}
 
 		public static void SetSkin(GameObject parentGO, MdlModelEntry[] modelEntries, MdlMaterialTable skinMaterials)
@@ -330,7 +1630,7 @@ namespace Chisel.Import.Source.VPKTools
 			// So we lookup the Renderers by name, assuming that all meshes are uniquely named 
 			// (since they're originated from fbx files this is more likely than not, but we probably should double check this / fixup when necessary)
 			var rendererLookup = new Dictionary<string, Renderer>();
-			var allChildRenderers = parentGO.GetComponentsInChildren<Renderer>();
+			var allChildRenderers = parentGO.GetComponentsInChildren<Renderer>(includeInactive: true);
 			foreach(var renderer in allChildRenderers)
 			{
 				rendererLookup[renderer.gameObject.name] = renderer;
@@ -349,12 +1649,24 @@ namespace Chisel.Import.Source.VPKTools
 					materials[i] = (materialIndex >= 0 && materialIndex < unityMaterials.Length) ? unityMaterials[materialIndex] : null;
 				}
 
-				var modelRenderer = rendererLookup[modelEntry.Name];
+				// A name that is not there is not fatal: once a model has been through a file and back,
+				// the renderers are whatever the model importer produced, and a skin that cannot find
+				// one of them should leave the rest correct rather than abort the whole import.
+				if (!rendererLookup.TryGetValue(modelEntry.Name, out var modelRenderer))
+				{
+					Debug.LogWarning($"[Chisel] skin references '{modelEntry.Name}', which has no renderer on {parentGO.name}");
+					continue;
+				}
 				modelRenderer.sharedMaterials = materials;
 			}
 		}
 
-		public static void PopulatePrefab(GameObject prefab, SourceModel model, MdlModelEntry[] modelEntries, MdlSkeleton skeleton)
+		/// <summary>
+		/// Builds the GameObject hierarchy for a model - bones, and one object per mesh per LOD -
+		/// ready to be written out. Animation is not built here: it goes into the model file as takes,
+		/// so Unity creates the clips on import rather than this importer creating them by hand.
+		/// </summary>
+		public static void BuildHierarchy(GameObject prefab, SourceModel model, MdlModelEntry[] modelEntries, MdlSkeleton skeleton, Matrix4x4? sourceRestPose = null)
 		{
 			var entryName = model.MDL.Name;
 
@@ -370,7 +1682,6 @@ namespace Chisel.Import.Source.VPKTools
 
 			prefab.name = entryName;
 
-			var clips = new List<AnimationClip>();
 			var lods = new List<LOD>();
 			LODGroup lodGroup = null;
 			if (hasMultipleLods.Count > 0)
@@ -383,8 +1694,6 @@ namespace Chisel.Import.Source.VPKTools
 						bone.transform.SetParent(prefab.transform, true);
 				}
 			}
-
-			bool staticPropHack = (model.MDL.Flags & Studioflags.StaticProp) == Studioflags.StaticProp;
 
 			for (var i = 0; i < modelEntries.Length; i++)
 			{
@@ -401,19 +1710,7 @@ namespace Chisel.Import.Source.VPKTools
 				if (hasMultipleLods.Contains(modelEntry.Name))
 					modelEntry.Name += "_LOD" + modelEntry.LodIndex;
 
-				modelEntry.GenerateMesh(prefab, skeleton, staticPropHack);
-				if (modelEntry.Animation)
-				{
-					if (clips.Count > 0)
-					{
-						foreach (var clip in clips)
-						{
-							clip.legacy = true;
-							modelEntry.Animation.AddClip(clip, clip.name);
-						}
-						modelEntry.Animation.clip = clips[0];
-					}
-				}
+				modelEntry.GenerateMesh(prefab, skeleton, sourceRestPose ?? Matrix4x4.identity);
 				if (lodGroup == null)
 					continue;
 
@@ -484,11 +1781,61 @@ namespace Chisel.Import.Source.VPKTools
 
 		private static MdlModelMaterials ImportModelTextures(GameResources gameResources, SourceModel model)
 		{
+			// The model's materials are written together (MaterialImporter.ImportAll): one refresh between them where each
+			// took one of its own. A reused model asks for them too, so after a material version bump every material of
+			// every model a map uses is rebuilt here - unless they were asked for first, with every other model's
+			// (PrepareMaterials), and are current by now.
+			var asked = FindMaterials(gameResources, model);
+			return MaterialsOf(model, asked, MaterialImporter.ImportAll(gameResources, asked.Requests));
+		}
+
+		/// <summary>
+		/// Imports the materials of these models together, as each model's import asks for its own (ImportModelTextures): one
+		/// MaterialImporter.ImportAll for all of them - one refresh for their textures and one for themselves, where each
+		/// model took its own. The models' imports then find them current.
+		/// </summary>
+		/// <param name="progress">Told the index of each material it builds and the count, for a progress bar.</param>
+		public static void PrepareMaterials(GameResources gameResources, IEnumerable<SourceModel> models, Action<int, int> progress = null)
+		{
+			var requests = new List<MaterialImporter.Request>();
+			foreach (var model in models)
+			{
+				using (Step("material requests"))
+					requests.AddRange(MaterialRequestsOf(gameResources, model));
+			}
+			if (requests.Count > 0)
+			{
+				using (Step("materials and their textures"))
+					MaterialImporter.ImportAll(gameResources, requests, progress);
+			}
+		}
+
+		/// <summary>
+		/// The requests a model's import imports its materials by (ImportModelTextures), in its order: for asking for a map's
+		/// models' materials together, first (GameResources.PrepareModels).
+		/// </summary>
+		internal static List<MaterialImporter.Request> MaterialRequestsOf(GameResources gameResources, SourceModel model)
+		{
+			return (model?.MDL?.TextureFilenames != null) ? FindMaterials(gameResources, model).Requests : new List<MaterialImporter.Request>();
+		}
+
+		/// <summary>
+		/// The materials a model names, as its import finds them (FindMaterials): the VMT of each of the MDL's texture names,
+		/// or null, and the request each one found is imported by, with the index of the texture it is for.
+		/// </summary>
+		sealed class ModelMaterialRequests
+		{
+			internal VMT[] SourceMaterials;
+			internal List<MaterialImporter.Request> Requests;
+			internal List<int> Requested;
+		}
+
+		static ModelMaterialRequests FindMaterials(GameResources gameResources, SourceModel model)
+		{
 			var mdlHeader = model.MDL;
 
 			var sourceMaterials = new VMT[mdlHeader.TextureFilenames.Length];
 			var outputPaths = new string[mdlHeader.TextureFilenames.Length];
-			var unityMaterials = new Material[mdlHeader.TextureFilenames.Length];
 			for (var i = 0; i < mdlHeader.TextureFilenames.Length; i++)
 			{
 				outputPaths[i] = default;
@@ -535,19 +1882,31 @@ namespace Chisel.Import.Source.VPKTools
 				}
 			}
 
+			var requests = new List<MaterialImporter.Request>(sourceMaterials.Length);
+			var requested = new List<int>(sourceMaterials.Length);
 			for (var i = 0; i < sourceMaterials.Length; i++)
 			{
 				if (sourceMaterials[i] == null)
 					continue;
 
 				var entry = gameResources.GetEntry(outputPaths[i], PackagePath.DefaultMaterialPaths);
-				if (entry != null)
-				{
-					var outputPath = PackagePath.GetOutputPath(entry.keyname);
-					unityMaterials[i] = MaterialImporter.Import(gameResources, sourceMaterials[i], outputPath);
-				} else
-					unityMaterials[i] = null;
+				if (entry == null)
+					continue;
+				requests.Add(new MaterialImporter.Request(sourceMaterials[i], PackagePath.GetOutputPath(entry.keyname)));
+				requested.Add(i);
 			}
+			return new ModelMaterialRequests { SourceMaterials = sourceMaterials, Requests = requests, Requested = requested };
+		}
+
+		// A model's materials as its import hands them on: the materials imported for the requests, at the texture each is
+		// for, and each skin's table of them
+		static MdlModelMaterials MaterialsOf(SourceModel model, ModelMaterialRequests asked, Material[] imported)
+		{
+			var mdlHeader = model.MDL;
+			var sourceMaterials = asked.SourceMaterials;
+			var unityMaterials = new Material[sourceMaterials.Length];
+			for (int k = 0; k < asked.Requested.Count; k++)
+				unityMaterials[asked.Requested[k]] = imported[k];
 
 			MdlMaterialTable[] skins = null;
 
@@ -611,61 +1970,7 @@ namespace Chisel.Import.Source.VPKTools
 
 			var modelEntries = new List<MdlModelEntry>();
 
-			{ 
-				skeleton = null;
-				bool hasBones = mdlHeader.Bones.Length > 1;
-				if (hasBones)
-				{
-					skeleton = new MdlSkeleton();
-					for (int i = 0; i < mdlHeader.Bones.Length; i++)
-					{
-						var bone = mdlHeader.Bones[i];
-						if (string.IsNullOrWhiteSpace(bone.Name))
-						{
-							if (i == 0)
-								bone.Name = "Root";
-							else
-								bone.Name = "Bone";
-						}
-						var boneObject = new GameObject(bone.Name);
-						boneObject.SetActive(false);
-						var boneObjectTransform = boneObject.transform;
-						skeleton.Bones.Add(boneObjectTransform);
-					}
-
-					for (int i = 0; i < mdlHeader.Bones.Length; i++)
-					{
-						var bone = mdlHeader.Bones[i];
-						var parentIndex = bone.ParentBone;
-						if (parentIndex >= 0 && parentIndex < mdlHeader.Bones.Length)
-						{
-							/*
-							var lineDrawer = skeleton.Bones[i].gameObject.AddComponent<BoneConnectionDrawer>();
-							lineDrawer.parent = skeleton.Bones[parentIndex];
-							*/
-							skeleton.Bones[i].SetParent(skeleton.Bones[parentIndex], true);
-						}
-
-
-						// TODO: figure out PositionScale/RotationScale, are those necessary?
-						var translation = bone.Position;// new Vector3(bone.Position.x * bone.PositionScale.x, bone.Position.y * bone.PositionScale.y, bone.Position.z * bone.PositionScale.z);
-						var scale = Vector3.one;//bone.RotationScale 
-						var rotation = bone.Quaternion;
-
-						//if (parentIndex < 0)
-						{
-							var m = Matrix4x4.TRS(translation, rotation, scale);
-							m = SourceEngineUnits.VmfSourceToUnity * m;
-							m.Decompose(out translation, out rotation, out scale);
-						}
-
-						skeleton.Bones[i].SetLocalPositionAndRotation(translation, rotation);
-						skeleton.Bones[i].localScale = scale;
-
-						skeleton.Bones[i].gameObject.SetActive(true);
-					}
-				}
-			}
+			skeleton = BuildSkeleton(mdlHeader);
 
 			
 			for (int bodyID = 0; bodyID < mdlHeader.Bodyparts.Length; ++bodyID)
@@ -673,7 +1978,11 @@ namespace Chisel.Import.Source.VPKTools
 				var vtxBodyPart	= vtxHeader.BodyPartHeaders[bodyID];
 				var mdlBodyPart	= mdlHeader.Bodyparts[bodyID];
 
-				for (int vtxModelID = 0; vtxModelID < mdlBodyPart.Models.Length; ++vtxModelID)
+				// A bodypart is a choice, not a set: Source shows one of its models at a time, picked by the
+				// entity's body value, which is how one marine wears a gasmask and the next a helmet. Nothing here
+				// reads a body value yet, and model 0 is what body 0 selects - so taking the first is the default
+				// loadout rather than an arbitrary pick.
+				for (int vtxModelID = 0; vtxModelID < Mathf.Min(1, mdlBodyPart.Models.Length); ++vtxModelID)
 				{
 					var vtxModel	= vtxBodyPart.ModelHeaders[vtxModelID];
 					var mdlModel	= mdlBodyPart.Models[vtxModelID];
@@ -714,18 +2023,21 @@ namespace Chisel.Import.Source.VPKTools
 
 							//var sourceMaterial = sourceMaterials[mdlMesh.MaterialIndex];
 
-							//var isTransparent  = sourceMaterial.HaveTransparency;
-							var isDoubleSided  = //material.NoCull || 
-												 (//isTransparent & 
-												((model.MDL.Flags & Studioflags.TranslucentTwopass) == Studioflags.TranslucentTwopass));
-
-							modelEntry.isDoubleSided = isDoubleSided;
 
 							modelEntry.Name = mdlModel.Name + " +" + mdlBodyPart.Name + "[" + mdlMesh.MaterialIndex + "]".Trim();
 
 							var indexLookup			= new Dictionary<int, int>();
-							var inverseIndexLookup	= new Dictionary<int, int>();
-							
+
+							// Source marks an eyeball mesh with materialtype 1 and puts the eyeball's own index in
+							// materialparam, which is read rather than inferred from the order the meshes come in.
+							EyeProjection? eyeProjection = null;
+							if (mdlMesh.MaterialType == kEyeballMaterialType && mdlModel.Eyeballs != null &&
+								(uint)mdlMesh.MaterialParam < (uint)mdlModel.Eyeballs.Length)
+							{
+								eyeProjection = EyeProjection.Build(mdlHeader, mdlModel.Eyeballs[mdlMesh.MaterialParam]);
+								modelEntry.HasEyeUvs = true;
+							}
+
 							var mdlMeshVertexIndexStart = mdlMesh.VertexIndexStart;
 
 							var meshEntry = new MdlMeshEntry()
@@ -760,6 +2072,17 @@ namespace Chisel.Import.Source.VPKTools
 											var vertex2 = vtxVertexOffsets[i1].OriginalMeshVertexIndex + mdlVertexOffset + mdlMeshVertexIndexStart;
 											var vertex3 = vtxVertexOffsets[i2].OriginalMeshVertexIndex + mdlVertexOffset + mdlMeshVertexIndexStart;
 
+											if ((uint)vertex1 >= (uint)vertices.Length ||
+												(uint)vertex2 >= (uint)vertices.Length ||
+												(uint)vertex3 >= (uint)vertices.Length)
+											{
+												throw new InvalidDataException(
+													$"Model {model.MDLEntry?.keyname ?? mdlHeader.Name} contains a VTX vertex outside its VVD " +
+													$"(body {bodyID}, model {vtxModelID}, LOD {nLod}, mesh {meshIndex}, " +
+													$"strip group {nGroup}, strip {nStrip}, triangle {i / 3}: " +
+													$"[{vertex1}, {vertex2}, {vertex3}] vs {vertices.Length} vertices).");
+											}
+
 											{
 												if (!indexLookup.TryGetValue(vertex1, out int index1)) index1 = -1;
 												if (!indexLookup.TryGetValue(vertex2, out int index2)) index2 = -1;
@@ -770,8 +2093,9 @@ namespace Chisel.Import.Source.VPKTools
 												{
 													index1 = modelEntry.Vertices.Count;
 													modelEntry.Vertices.Add(vertices[vertex1].Position);
-													modelEntry.Normals.Add(vertices[vertex1].Normal);
+													modelEntry.Normals.Add(eyeProjection?.SphereNormal(vertices[vertex1].Position) ?? vertices[vertex1].Normal);
 													modelEntry.Uvs.Add(SourceEngineUnits.VmfFixTexcoord(vertices[vertex1].TexCoord));
+													modelEntry.EyeUvs.Add(eyeProjection?.Project(vertices[vertex1].Position) ?? Vector2.zero);
 													if (hasBones) modelEntry.BoneWeights.Add(ToUnityBoneWeight(vertices[vertex1]));
 													if (tangents != null) modelEntry.Tangents.Add(tangents[vertex1]);
 													indexLookup[vertex1] = index1;
@@ -781,8 +2105,9 @@ namespace Chisel.Import.Source.VPKTools
 												{
 													index2 = modelEntry.Vertices.Count;
 													modelEntry.Vertices.Add(vertices[vertex2].Position);
-													modelEntry.Normals.Add(vertices[vertex2].Normal);
+													modelEntry.Normals.Add(eyeProjection?.SphereNormal(vertices[vertex2].Position) ?? vertices[vertex2].Normal);
 													modelEntry.Uvs.Add(SourceEngineUnits.VmfFixTexcoord(vertices[vertex2].TexCoord));
+													modelEntry.EyeUvs.Add(eyeProjection?.Project(vertices[vertex2].Position) ?? Vector2.zero);
 													if (hasBones) modelEntry.BoneWeights.Add(ToUnityBoneWeight(vertices[vertex2]));
 													if (tangents != null) modelEntry.Tangents.Add(tangents[vertex2]);
 													indexLookup[vertex2] = index2;
@@ -792,67 +2117,14 @@ namespace Chisel.Import.Source.VPKTools
 												{
 													index3 = modelEntry.Vertices.Count;
 													modelEntry.Vertices.Add(vertices[vertex3].Position);
-													modelEntry.Normals.Add(vertices[vertex3].Normal);
+													modelEntry.Normals.Add(eyeProjection?.SphereNormal(vertices[vertex3].Position) ?? vertices[vertex3].Normal);
 													modelEntry.Uvs.Add(SourceEngineUnits.VmfFixTexcoord(vertices[vertex3].TexCoord));
+													modelEntry.EyeUvs.Add(eyeProjection?.Project(vertices[vertex3].Position) ?? Vector2.zero);
 													if (hasBones) modelEntry.BoneWeights.Add(ToUnityBoneWeight(vertices[vertex3]));
 													if (tangents != null) modelEntry.Tangents.Add(tangents[vertex3]);
 													indexLookup[vertex3] = index3;
 												}
 
-												#pragma warning disable CS0162 // Unreachable code detected
-												if (SourceEngineUnits.InvertPlanes)
-												{
-													meshEntry.Indices.Add(index1);
-													meshEntry.Indices.Add(index3);
-													meshEntry.Indices.Add(index2);
-												} else
-												{
-													meshEntry.Indices.Add(index1);
-													meshEntry.Indices.Add(index2);
-													meshEntry.Indices.Add(index3);
-												}
-												#pragma warning restore CS0162 // Unreachable code detected
-											}
-
-											if (isDoubleSided)
-											{
-												if (!inverseIndexLookup.TryGetValue(vertex1, out int index1)) index1 = -1;
-												if (!inverseIndexLookup.TryGetValue(vertex2, out int index2)) index2 = -1;
-												if (!inverseIndexLookup.TryGetValue(vertex3, out int index3)) index3 = -1;
-
-												if (index1 == -1)
-												{
-													index1 = modelEntry.Vertices.Count;
-													modelEntry.Vertices.Add(vertices[vertex1].Position);
-													modelEntry.Normals.Add(-vertices[vertex1].Normal);
-													modelEntry.Uvs.Add(SourceEngineUnits.VmfFixTexcoord(vertices[vertex1].TexCoord));
-													if (hasBones) modelEntry.BoneWeights.Add(ToUnityBoneWeight(vertices[vertex1]));
-													if (tangents != null) modelEntry.Tangents.Add(-tangents[vertex1]);
-													inverseIndexLookup[vertex1] = index1;
-												}
-
-												if (index3 == -1)
-												{
-													index3 = modelEntry.Vertices.Count;
-													modelEntry.Vertices.Add(vertices[vertex3].Position);
-													modelEntry.Normals.Add(-vertices[vertex3].Normal);
-													modelEntry.Uvs.Add(SourceEngineUnits.VmfFixTexcoord(vertices[vertex3].TexCoord));
-													if (hasBones) modelEntry.BoneWeights.Add(ToUnityBoneWeight(vertices[vertex3]));
-													if (tangents != null) modelEntry.Tangents.Add(-tangents[vertex3]);
-													inverseIndexLookup[vertex3] = index3;
-												}
-
-												if (index2 == -1)
-												{
-													index2 = modelEntry.Vertices.Count;
-													modelEntry.Vertices.Add(vertices[vertex2].Position);
-													modelEntry.Normals.Add(-vertices[vertex2].Normal);
-													modelEntry.Uvs.Add(SourceEngineUnits.VmfFixTexcoord(vertices[vertex2].TexCoord));
-													if (hasBones) modelEntry.BoneWeights.Add(ToUnityBoneWeight(vertices[vertex2]));
-													if (tangents != null) modelEntry.Tangents.Add(-tangents[vertex2]);
-													inverseIndexLookup[vertex2] = index2;
-												}
-												
 												#pragma warning disable CS0162 // Unreachable code detected
 												if (SourceEngineUnits.InvertPlanes)
 												{
@@ -889,357 +2161,20 @@ namespace Chisel.Import.Source.VPKTools
 			return modelEntries.ToArray();
 		}
 
-		// TODO: clean up below
 
-		private static StudioSequenceDescription pSeqdesc(MDL header, int i )
-		{
-			var localSequences = header.LocalSequences;
-			Debug.Assert( ( i >= 0 && i < localSequences.Length ) || ( i == 1 && localSequences.Length <= 1 ) );
-			if ( i < 0 || i >= localSequences.Length )
-			{
-				if ( localSequences.Length <= 0 )
-				{
-					// Return a zero'd out struct reference if we've got nothing.
-					// C_BaseObject::StopAnimGeneratedSounds was crashing due to this function
-					//	returning a reference to garbage. It should now see numevents is 0,
-					//	and bail.
-					return StudioSequenceDescription.empty;
-				}
 
-				// Avoid reading random memory.
-				i = 0;
-			}
-	
-			//if (m_pVModel == null)
-			//{
-			//	return localSequences[i];
-			//}
+		/// <summary>
+		/// Whether to import MDL animations.
+		/// <para>
+		/// Animation goes into the model file as takes and Unity creates the clips on import, so the cost is a
+		/// larger file rather than thousands of serialized sub-assets.
+		/// </para>
+		/// <para>
+		/// It is still not free. Most models have no sequences at all, but the shared animation models
+		/// hold hundreds.
+		/// </para>
+		/// </summary>
+		public static bool ImportAnimations = true;
 
-			MDL pStudioHdr = header;//GroupStudioHdr( m_pVModel.m_seq[i].group );
-
-			return pStudioHdr.LocalSequences[i];// m_pVModel.m_seq[i].index ];
-		}
-
-		private static StudioAnimationDescription pLocalAnimdesc(MDL header, int i )
-		{
-			var localAnimationDescriptions = header.LocalAnimationDescriptions;
-			if (i < 0 || i >= localAnimationDescriptions.Length) i = 0;
-			return localAnimationDescriptions[i];
-		}
-
-		private static StudioAnimationDescription pAnimdesc(MDL header,  int i ) 
-		{ 
-			if (header.IncludeModels.Length == 0)
-			{
-				return pLocalAnimdesc(header, i );
-			}
-			var localAnimationDescriptions = header.LocalAnimationDescriptions;
-			if (i < 0 || i >= localAnimationDescriptions.Length) i = 0;
-			return localAnimationDescriptions[i];
-			/*
-			virtualmodel_t *pVModel = (virtualmodel_t *)header.GetVirtualModel();
-			virtualgroup_t			pGroup		= &pVModel.m_group[ pVModel.m_anim[i].group ];
-			MdlHeader		pStudioHdr	= pGroup.GetStudioHdr();
-			return pLocalAnimdesc(pStudioHdr, pVModel.m_anim[i].index );*/
-		}
-		/*
-		static void ExtractAnimValue( int frame, StudioAnimValue panimvalue, float scale, out float v1)
-		{
-			if ( panimvalue == null )
-			{
-				v1 = 0;
-				return;
-			}
-
-			int k = frame;
-
-			while (panimvalue.Total <= k)
-			{
-				k -= panimvalue.Total;
-				panimvalue += panimvalue.Valid + 1;
-				if ( panimvalue.Total == 0 )
-				{
-					Debug.Assert(false); // running off the end of the animation stream is bad
-					v1 = 0;
-					return;
-				}
-			}
-			if (panimvalue.Valid > k)
-			{
-				v1 = panimvalue[k+1].value * scale;
-			}
-			else
-			{
-				// get last valid data block
-				v1 = panimvalue[panimvalue.Valid].value * scale;
-			}
-		}
-
-		//-----------------------------------------------------------------------------
-		// Purpose: return a sub frame rotation for a single bone
-		//-----------------------------------------------------------------------------
-		static void CalcBoneQuaternion(int frame, float s, 
-									   Quaternion baseQuat, Vector3 baseRot, Vector3 baseRotScale, 
-									   StudioBoneFlags iBaseFlags, Quaternion baseAlignment, 
-									   StudioAnimation panim, out Quaternion q)
-		{
-			if ( (panim.Flags & StudioAnimationFlags.RawRotation) != 0 ||
-				 (panim.Flags & StudioAnimationFlags.RawRotation2) != 0 )
-			{
-				q = panim.Rotation;
-				return;
-			}
-
-			if ( (panim.Flags & StudioAnimationFlags.AnimRotation) == 0 )
-			{
-				if ((panim.Flags & StudioAnimationFlags.Delta) != 0)
-				{
-					q = Quaternion.identity;
-				}
-				else
-				{
-					q = baseQuat;
-				}
-				return;
-			}
-
-			var values = panim.AnimValues;
-
-			if (s > 0.001f)
-			{
-				Quaternion	q1, q2;
-				Vector3		eulerAngle1, eulerAngle2;
-
-				ExtractAnimValue( frame, values[0], baseRotScale.x, eulerAngle1.x, eulerAngle2.x );
-				ExtractAnimValue( frame, values[1], baseRotScale.y, eulerAngle1.y, eulerAngle2.y );
-				ExtractAnimValue( frame, values[2], baseRotScale.z, eulerAngle1.z, eulerAngle2.z );
-
-				if ((panim.Flags & StudioAnimationFlags.Delta) == 0)
-				{
-					eulerAngle1.x = eulerAngle1.x + baseRot.x;
-					eulerAngle1.y = eulerAngle1.y + baseRot.y;
-					eulerAngle1.z = eulerAngle1.z + baseRot.z;
-					eulerAngle2.x = eulerAngle2.x + baseRot.x;
-					eulerAngle2.y = eulerAngle2.y + baseRot.y;
-					eulerAngle2.z = eulerAngle2.z + baseRot.z;
-				}
-				
-				if (eulerAngle1.x != eulerAngle2.x || eulerAngle1.y != eulerAngle2.y || eulerAngle1.z != eulerAngle2.z)
-				{
-					AngleQuaternion( eulerAngle1, q1 );
-					AngleQuaternion( eulerAngle2, q2 );
-					
-					QuaternionBlend( q1, q2, s, q );
-				}
-				else
-				{
-					AngleQuaternion( eulerAngle1, q );
-				}
-			}
-			else
-			{
-				Vector3 angle;
-
-				ExtractAnimValue( frame, values[0], baseRotScale.x, out angle.x );
-				ExtractAnimValue( frame, values[1], baseRotScale.y, out angle.y );
-				ExtractAnimValue( frame, values[2], baseRotScale.z, out angle.z );
-				
-				if ((panim.Flags & StudioAnimationFlags.Delta) == 0)
-				{
-					angle.x = angle.x + baseRot.x;
-					angle.y = angle.y + baseRot.y;
-					angle.z = angle.z + baseRot.z;
-				}
-				
-				AngleQuaternion( angle, q );
-			}
-			
-			// align to unified bone
-			if ((panim.Flags & StudioAnimationFlags.Delta) == 0 && 
-				(iBaseFlags & StudioBoneFlags.FixedAlignment) != 0)
-			{
-				QuaternionAlign( baseAlignment, q, q );
-			}
-		}
-
-		static void CalcBoneQuaternion( int frame, float s, 
-								StudioBone pBone,
-								StudioAnimation panim, 
-								out Quaternion q)
-		{
-			CalcBoneQuaternion( frame, s, pBone.Quaternion, pBone.RadianEulerRotation, pBone.RotationScale, pBone.Flags, pBone.QuaternionAlignment, panim, out q );
-		}
-		*/
-
-		private static void SetupSingleBoneMatrix(MDL					 header, 
-										  StudioSequenceDescription	 seqdesc, 
-										  StudioAnimationDescription animdesc, 
-										  StudioAnimation			 panim, 
-										  StudioBone				 pbone,
-										  int iBone, 
-										  out Vector3 bonePos, out Quaternion boneQuat)
-		{
-			//int iLocalFrame = iFrame;
-			//float s = 0;
-			
-			// search for bone
-			while ((panim != null) && panim.Bone != iBone)
-			{
-				panim = panim.Next;
-			}
-
-			// look up animation if found, if not, initialize
-			if (panim != null && seqdesc.boneWeights[iBone] > 0)
-			{
-				throw new NotImplementedException(); // code beyond this has not been implemented/tested
-				//CalcBoneQuaternion( iLocalFrame, s, pbone, null, panim, boneQuat );
-				//CalcBonePosition  ( iLocalFrame, s, pbone, null, panim, bonePos );
-			}
-			else if ((animdesc.flags & AnimationType.Delta) != 0)
-			{
-				boneQuat = Quaternion.identity;
-				bonePos = Vector3.zero;
-			}
-			else
-			{
-				boneQuat = pbone.Quaternion;
-				bonePos = pbone.Position;
-			}
-		}
-
-		static readonly Dictionary<string, AnimationClip[]> modelAnimationClips = new Dictionary<string, AnimationClip[]>();
-
-		static List<AnimationClip> localClips = new List<AnimationClip>();
-
-		private static AnimationClip[] ModelToClips(MDL header, string modelName, string modelLabel)
-		{
-			AnimationClip[] modelClips;
-			if (modelAnimationClips.TryGetValue(modelName + ":" + modelLabel, out modelClips))
-				return modelClips;
-
-			//return new AnimationClip[0];
-			var bones			= header.Bones;
-			var localSequences	= header.LocalSequences;
-
-			localClips.Clear();
-
-			var xPositionKeys = new List<Keyframe>();
-			var yPositionKeys = new List<Keyframe>();
-			var zPositionKeys = new List<Keyframe>();
-
-			var xRotationKeys = new List<Keyframe>();
-			var yRotationKeys = new List<Keyframe>();
-			var zRotationKeys = new List<Keyframe>();
-			var wRotationKeys = new List<Keyframe>();
-
-			for (int s = 0; s < localSequences.Length; s++)
-			{
-				var localSequence	= localSequences[s];
-				var name			= localSequence.label;
-
-				if (!string.IsNullOrEmpty(modelLabel) && name != modelLabel)
-					continue;
-
-				StudioAnimationDescription animdesc = pAnimdesc(header, localSequence.anim[0, 0]);
-
-				//Debug.Log(animdesc.numframes);
-				
-				WrapMode wrapMode = WrapMode.Default;
-				if ((localSequence.flags & AnimationType.Looping) != 0)
-					wrapMode = WrapMode.Loop;
-
-				var animationClip = new AnimationClip() { name = name };
-				for (int b = 0; b < bones.Length; b++)
-				{
-					if (localSequence.boneWeights[b] <= 0)
-						continue;
-
-					xPositionKeys.Clear();
-					yPositionKeys.Clear();
-					zPositionKeys.Clear();
-
-					xRotationKeys.Clear();
-					yRotationKeys.Clear();
-					zRotationKeys.Clear();
-					wRotationKeys.Clear();
-
-					Vector3    prevBonePos = Vector3.zero;
-					Quaternion prevBoneQuat = Quaternion.identity;
-					StudioBone pbone = header.Bones[b];
-
-					float fps = (animdesc.fps > 0) ? animdesc.fps : 30;
-
-					for (int f = 0; f < animdesc.numframes; f++)
-					{
-						var time = f / fps;
-						Vector3    bonePos;
-						Quaternion boneQuat;
-
-						StudioAnimation panim = animdesc.pAnim(header, ref f);
-						SetupSingleBoneMatrix(header, localSequence, animdesc, panim, pbone, b, out bonePos, out boneQuat);
-
-						if (f == 0 || bonePos.x  != prevBonePos.x ) xPositionKeys.Add(new Keyframe(time, bonePos.x));
-						if (f == 0 || bonePos.y  != prevBonePos.y ) yPositionKeys.Add(new Keyframe(time, bonePos.y));
-						if (f == 0 || bonePos.z  != prevBonePos.z ) zPositionKeys.Add(new Keyframe(time, bonePos.z));
-
-						if (f == 0 || boneQuat.x != prevBoneQuat.x) xRotationKeys.Add(new Keyframe(time, boneQuat.x));
-						if (f == 0 || boneQuat.y != prevBoneQuat.y) yRotationKeys.Add(new Keyframe(time, boneQuat.y));
-						if (f == 0 || boneQuat.z != prevBoneQuat.z) zRotationKeys.Add(new Keyframe(time, boneQuat.z));
-						if (f == 0 || boneQuat.w != prevBoneQuat.w) wRotationKeys.Add(new Keyframe(time, boneQuat.w));
-
-						prevBonePos = bonePos;
-						prevBoneQuat = boneQuat;
-					}
-
-					if (xPositionKeys.Count > 0)
-					{
-						var xPositionCurve = new AnimationCurve(xPositionKeys.ToArray()) { postWrapMode = wrapMode, preWrapMode = wrapMode };
-						animationClip.SetCurve("", typeof(Transform), "localPosition.x", xPositionCurve);
-					}
-
-					if (yPositionKeys.Count > 0)
-					{
-						var yPositionCurve = new AnimationCurve(yPositionKeys.ToArray()) { postWrapMode = wrapMode, preWrapMode = wrapMode };
-						animationClip.SetCurve("", typeof(Transform), "localPosition.y", yPositionCurve);
-					}
-
-					if (zPositionKeys.Count > 0)
-					{
-						var zPositionCurve = new AnimationCurve(zPositionKeys.ToArray()) { postWrapMode = wrapMode, preWrapMode = wrapMode };
-						animationClip.SetCurve("", typeof(Transform), "localPosition.z", zPositionCurve);
-					}
-
-					if (xRotationKeys.Count > 0)
-					{
-						var xRotationCurve = new AnimationCurve(xRotationKeys.ToArray()) { postWrapMode = wrapMode, preWrapMode = wrapMode };
-						animationClip.SetCurve("", typeof(Transform), "localRotation.x", xRotationCurve);
-					}
-
-					if (yRotationKeys.Count > 0)
-					{
-						var yRotationCurve = new AnimationCurve(yRotationKeys.ToArray()) { postWrapMode = wrapMode, preWrapMode = wrapMode };
-						animationClip.SetCurve("", typeof(Transform), "localRotation.y", yRotationCurve);
-					}
-
-					if (zRotationKeys.Count > 0)
-					{
-						var zRotationCurve = new AnimationCurve(zRotationKeys.ToArray()) { postWrapMode = wrapMode, preWrapMode = wrapMode };
-						animationClip.SetCurve("", typeof(Transform), "localRotation.z", zRotationCurve);
-					}
-
-					if (wRotationKeys.Count > 0)
-					{
-						var wRotationCurve = new AnimationCurve(wRotationKeys.ToArray()) { postWrapMode = wrapMode, preWrapMode = wrapMode };
-						animationClip.SetCurve("", typeof(Transform), "localRotation.z", wRotationCurve);
-					}
-				}
-				localClips.Add(animationClip);
-				//break;
-			}
-
-			modelClips = localClips.ToArray();
-			modelAnimationClips[modelName + ":" + modelLabel] = modelClips;
-			return modelClips;
-		}
 	}
 }

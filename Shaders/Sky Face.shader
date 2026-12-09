@@ -1,0 +1,188 @@
+// A Source sky face: a face of the level textured with the sky (toolsskybox). The game draws nothing there, so the sky
+// shows through. Here the face draws what the sky shows at that pixel - the 3D skybox's view when a SourceSkyCamera
+// drew one (_SourceSky3D), the 2D sky's cubemap otherwise. The properties are the 2D sky's (Skybox/Cubemap Skybox).
+//
+// It is an ordinary opaque surface: it writes its depth and hides what is behind it, in every view. A Source map is
+// sealed, and a sky face is one of the solids that seals it, so nothing beyond one is meant to be seen. Source keeps
+// that out with its areas and PVS (CSkyboxView in viewrender.cpp); a sealed wall that writes depth does the same.
+//
+// It is not a backdrop at the far plane: the 3D skybox is real geometry boxed in by sky faces, and the cards painted
+// inside it are often "$translucent" UnlitGeneric, which never occlude. Behind a sky face that did not occlude either,
+// the rest of the level would show through.
+//
+// Alpha 0 marks the pixel as sky, for Chisel/Source/Fog, which never fogs the sky - Source's world fog is for the
+// world, and the 3D skybox carries its own (CSkyboxView::Enable3dSkyboxFog). The fog cannot read that off the depth:
+// a sky face writes the depth of a wall a few metres away, and fogging it by that distance would paint the level's
+// haze over the vista. The marker has to be written here, where the surface knows what it is.
+Shader "Chisel/Source/Sky Face"
+{
+    Properties
+    {
+        [NoScaleOffset] _Tex ("Cubemap", Cube) = "" {}
+        _Tint ("Tint", Color) = (1,1,1,1)
+        _Exposure ("Exposure", Range(0,8)) = 1
+        _Rotation ("Horizontal Rotation", Range(0,360)) = 0
+    }
+
+    SubShader
+    {
+        Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Opaque" "Queue"="Geometry" }
+
+        HLSLINCLUDE
+        #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+
+        CBUFFER_START(UnityPerMaterial)
+            half4 _Tint;
+            half _Exposure;
+            float _Rotation;
+        CBUFFER_END
+
+        struct Attributes
+        {
+            float4 positionOS : POSITION;
+            UNITY_VERTEX_INPUT_INSTANCE_ID
+        };
+        ENDHLSL
+
+        Pass
+        {
+            Name "SkyFace"
+            Tags { "LightMode"="UniversalForwardOnly" }
+            ZWrite On
+            ZTest LEqual
+            Cull Back
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex Vert
+            #pragma fragment Frag
+			// The GPU Resident Drawer and Entities Graphics draw nothing, and report nothing, for a pass without a
+			// DOTS_INSTANCING_ON variant.
+			#pragma multi_compile _ DOTS_INSTANCING_ON
+
+            TEXTURECUBE(_Tex); SAMPLER(sampler_Tex);
+            TEXTURE2D(_SourceSky3D); SAMPLER(sampler_SourceSky3D);
+            float _SourceSky3DEnabled;
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float3 positionWS : TEXCOORD0;
+            };
+
+            Varyings Vert(Attributes input)
+            {
+                UNITY_SETUP_INSTANCE_ID(input);
+                Varyings output;
+                output.positionWS = TransformObjectToWorld(input.positionOS.xyz);
+                output.positionCS = TransformWorldToHClip(output.positionWS);
+                return output;
+            }
+
+            half4 Frag(Varyings input) : SV_Target
+            {
+                UNITY_BRANCH
+                if (_SourceSky3DEnabled > 0.5)
+                    return half4(SAMPLE_TEXTURE2D(_SourceSky3D, sampler_SourceSky3D, GetNormalizedScreenSpaceUV(input.positionCS)).rgb, 0);
+
+                // The 2D sky along the view, as Skybox/Cubemap Skybox draws it
+                float3 direction = normalize(input.positionWS - GetCameraPositionWS());
+                float sinAngle, cosAngle;
+                sincos(radians(_Rotation), sinAngle, cosAngle);
+                direction = float3(direction.x * cosAngle - direction.z * sinAngle, direction.y, direction.x * sinAngle + direction.z * cosAngle);
+                half4 color = SAMPLE_TEXTURECUBE(_Tex, sampler_Tex, direction);
+                color.rgb *= _Tint.rgb * _Exposure;
+                return half4(color.rgb, 0);
+            }
+            ENDHLSL
+        }
+
+        Pass
+        {
+            Name "DepthOnly"
+            Tags { "LightMode"="DepthOnly" }
+            ZWrite On
+            ColorMask R
+            Cull Back
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex Vert
+            #pragma fragment Frag
+			// The GPU Resident Drawer and Entities Graphics draw nothing, and report nothing, for a pass without a
+			// DOTS_INSTANCING_ON variant.
+			#pragma multi_compile _ DOTS_INSTANCING_ON
+
+            float4 Vert(Attributes input) : SV_POSITION
+            {
+                UNITY_SETUP_INSTANCE_ID(input);
+                return TransformObjectToHClip(input.positionOS.xyz);
+            }
+
+            half Frag() : SV_Target
+            {
+                return 0;
+            }
+            ENDHLSL
+        }
+
+        // Without this pass a sky face is missing from the camera's depth texture whenever URP runs a depth-normals
+        // prepass rather than a plain depth one, which the Decal renderer feature is enough to bring about. A sky face
+        // then seals the frame while writing nothing any depth reader can see, and everything drawn over it - a
+        // translucent backdrop card in the 3D skybox, say - is measured against whatever lies beyond the face instead
+        // of against the face.
+        Pass
+        {
+            Name "DepthNormalsOnly"
+            Tags { "LightMode"="DepthNormalsOnly" }
+            ZWrite On
+            Cull Back
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex Vert
+            #pragma fragment Frag
+			// The GPU Resident Drawer and Entities Graphics draw nothing, and report nothing, for a pass without a
+			// DOTS_INSTANCING_ON variant.
+			#pragma multi_compile _ DOTS_INSTANCING_ON
+            #pragma multi_compile_fragment _ _GBUFFER_NORMALS_OCT
+
+            struct NormalAttributes
+            {
+                float4 positionOS : POSITION;
+                float3 normalOS   : NORMAL;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct NormalVaryings
+            {
+                float4 positionCS : SV_POSITION;
+                float3 normalWS   : TEXCOORD0;
+            };
+
+            NormalVaryings Vert(NormalAttributes input)
+            {
+                UNITY_SETUP_INSTANCE_ID(input);
+                NormalVaryings output;
+                output.positionCS = TransformObjectToHClip(input.positionOS.xyz);
+                output.normalWS   = TransformObjectToWorldNormal(input.normalOS);
+                return output;
+            }
+
+            // Encoded the way URP's own depth-normals passes encode it, as ChiselSourceUnlitPasses.hlsl does
+            half4 Frag(NormalVaryings input) : SV_Target
+            {
+            #if defined(_GBUFFER_NORMALS_OCT)
+                float3 normalWS = normalize(input.normalWS);
+                float2 octNormalWS = PackNormalOctQuadEncode(normalWS);
+                float2 remappedOctNormalWS = saturate(octNormalWS * 0.5 + 0.5);
+                return half4(half3(PackFloat2To888(remappedOctNormalWS)), 0.0);
+            #else
+                return half4(NormalizeNormalPerPixel(input.normalWS), 0.0);
+            #endif
+            }
+            ENDHLSL
+        }
+    }
+    FallBack Off
+}

@@ -1,12 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Globalization;
 using System.IO;
 using System.Text;
 
 using Debug = UnityEngine.Debug;
+using Vector2 = UnityEngine.Vector2;
 using Vector3 = UnityEngine.Vector3;
 using Vector4 = UnityEngine.Vector4;
+using Matrix4x4 = UnityEngine.Matrix4x4;
 
 namespace Chisel.Import.Source.VPKTools
 {
@@ -35,73 +38,33 @@ namespace Chisel.Import.Source.VPKTools
 			return Encoding.ASCII.GetString(bytes);
 		}
 
+		/// <summary>
+		/// A colour parameter of a VMT, read the way the material system reads a vector parameter: "[r g b]"
+		/// as written, "{r g b}" divided down from 0..255 (<see cref="ParseDoubles"/>), and a single number
+		/// as a grey. Nothing else is done to it - whether Source then takes the value out of gamma space
+		/// differs from one parameter to the next, so that is left to whoever applies it.
+		/// </summary>
+		/// <remarks>
+		/// This is not a VMF light parser: dividing every component by 255 and raising it to 2.2, with a fourth read as a
+		/// brightness, would turn "[1 1 1]" into 0.000005 and make the $phongtint, $color and $selfillumtint of many
+		/// materials black.
+		/// </remarks>
 		public static RGBColor ParseColor(string stringValue)
 		{
 			var values = ParseDoubles(stringValue);
 			if (values == null || values.Length == 0)
 				return null;
 
-			if (values.Length == 8)
-			{
-				values[0] = values[4];
-				values[1] = values[5];
-				values[2] = values[6];
-				values[3] = values[7];
-				Array.Resize(ref values, 4);
-			}
-
-			for (int i = 0; i < values.Length; i++)
-			{
-				if (values[i] < 0.0f)
-				{
-					Debug.LogWarning($"Invalid light color '{stringValue}'");
-					return null;
-				}
-			}
-
-			
-			switch (values.Length)
-			{
-				case 1:
-				{
-					values[0] = Math.Pow( values[0] / 255.0, 2.2);
-					values = new[] { values[0], values[0], values[0] };
-					break;
-				}
-				case 3:
-				{
-					values[0] = Math.Pow(values[0] / 255.0, 2.2);
-					values[1] = Math.Pow(values[1] / 255.0, 2.2);
-					values[2] = Math.Pow(values[2] / 255.0, 2.2);
-					break;
-				}
-				case 4:
-				{
-					values[0] = Math.Pow(values[0] / 255.0, 2.2);
-					values[1] = Math.Pow(values[1] / 255.0, 2.2);
-					values[2] = Math.Pow(values[2] / 255.0, 2.2);
-
-					var scale = values[3] / 255.0;
-					values[0] *= scale;
-					values[1] *= scale;
-					values[2] *= scale;
-					break;
-				}
-
-				default:
-				{
-					Debug.LogWarning($"Invalid light color '{stringValue}'");
-					return null;
-				}
-			}
-
-			var color = new RGBColor
+			// A single number is a scalar parameter, and the material system hands a scalar to a colour as
+			// a grey; a vector shorter than three leaves the rest at zero.
+			if (values.Length == 1)
+				return new RGBColor { r = (float)values[0], g = (float)values[0], b = (float)values[0] };
+			return new RGBColor
 			{
 				r = (float)values[0],
 				g = (float)values[1],
-				b = (float)values[2]
+				b = (values.Length > 2) ? (float)values[2] : 0
 			};
-			return color;
 		}
 
 		public static bool SafeParse(string input, out float output)
@@ -111,7 +74,7 @@ namespace Chisel.Import.Source.VPKTools
 			if (string.IsNullOrWhiteSpace(input))
 				return false;
 			input = input.Replace("..", ".").Replace(',', '.');
-			if (input[0] == '-' && input[1] == '.')
+			if (input.Length > 1 && input[0] == '-' && input[1] == '.')
 			{
 				input = "-0" + input.Substring(1);
 			} else
@@ -131,7 +94,7 @@ namespace Chisel.Import.Source.VPKTools
 			if (string.IsNullOrWhiteSpace(input))
 				return false;
 			input = input.Replace("..", ".").Replace(',', '.');
-			if (input[0] == '-' && input[1] == '.')
+			if (input.Length > 1 && input[0] == '-' && input[1] == '.')
 			{
 				input = "-0" + input.Substring(1);
 			} else
@@ -165,20 +128,35 @@ namespace Chisel.Import.Source.VPKTools
 				else
 					input = input.Substring(1);
 			}
-			var values = input.Split(new [] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+			var tokens = input.Split(new [] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+			var values = new List<string>(tokens.Length);
+			for (var i = 0; i < tokens.Length; i++)
+			{
+				var token = tokens[i];
+				// Some shipped materials write a decimal point apart from its digits ("[.125 -.5 . 5]").
+				// Read it as .5: rejecting the whole vector would flood a map import with warnings
+				// for valid game data.
+				if (token == "." && i + 1 < tokens.Length &&
+					Double.TryParse(tokens[i + 1].TrimEnd(']'), NumberStyles.Integer,
+									CultureInfo.InvariantCulture, out _))
+				{
+					token += tokens[++i];
+				}
+				values.Add(token);
+			}
 			var result = Vector3.zero;
-			if (values.Length != 3)
+			if (values.Count != 3)
 			{
 				Debug.LogWarning($"Unexpected value found {input}");
-				if (values.Length == 0)
+				if (values.Count == 0)
 					return result;
-				if (values.Length == 1)
+				if (values.Count == 1)
 				{
 					if (!SafeParse(values[0], out result.x))
 						return result;
 					return result;
 				}
-				if (values.Length == 2)
+				if (values.Count == 2)
 				{
 					if (!SafeParse(values[0], out result.x) ||
 						!SafeParse(values[1], out result.y))
@@ -196,6 +174,95 @@ namespace Chisel.Import.Source.VPKTools
 			}
 
 			return result;
+		}
+
+		/// <summary>
+		/// A texture transform parameter ($basetexturetransform and its kin), in the two forms the material system
+		/// accepts: the sixteen numbers of the matrix in brackets, row by row, or "center x y scale x y rotate
+		/// degrees translate x y". The second form is composed as the TextureTransform proxy composes it: move the
+		/// center to the origin, scale, rotate counter-clockwise, move the center back, translate. A key left out
+		/// keeps its default (center .5 .5, scale 1 1, rotate 0, translate 0 0), and a token that is not a number
+		/// (a proxy variable such as $angle) leaves that value at its default too.
+		/// </summary>
+		/// <remarks>
+		/// The Valve Developer Wiki documents the keys, their defaults and that the rotation is counter-clockwise
+		/// in degrees; the order the four are combined in is the proxy's and is not spelled out in public engine
+		/// source for the string form.
+		/// </remarks>
+		public static Matrix4x4? ParseTextureTransform(string input)
+		{
+			if (string.IsNullOrWhiteSpace(input))
+				return null;
+			input = input.Trim();
+			if (input[0] == '[')
+			{
+				var values = ParseDoubles(input);
+				if (values == null || values.Length < 16)
+					return null;
+				var matrix = new Matrix4x4();
+				for (int row = 0; row < 4; row++)
+					for (int column = 0; column < 4; column++)
+						matrix[row, column] = (float)values[row * 4 + column];
+				return matrix;
+			}
+
+			var tokens = input.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+			var center = new Vector2(0.5f, 0.5f);
+			var scale = Vector2.one;
+			var translate = Vector2.zero;
+			var rotate = 0.0f;
+			var any = false;
+			for (int i = 0; i < tokens.Length; i++)
+			{
+				switch (tokens[i].ToLowerInvariant())
+				{
+					case "center":    any = true; ReadPair(tokens, ref i, ref center); break;
+					case "scale":     any = true; ReadPair(tokens, ref i, ref scale); break;
+					case "translate": any = true; ReadPair(tokens, ref i, ref translate); break;
+					case "rotate":
+					{
+						any = true;
+						if (i + 1 < tokens.Length && SafeParse(tokens[i + 1], out float angle))
+						{
+							rotate = angle;
+							i++;
+						}
+						break;
+					}
+				}
+			}
+			if (!any)
+				return null;
+
+			var toOrigin = Matrix4x4.Translate(new Vector3(-center.x, -center.y, 0));
+			var scaled   = Matrix4x4.Scale(new Vector3(scale.x, scale.y, 1));
+			// MatrixBuildRotateZ: x' = cos x - sin y, y' = sin x + cos y.
+			var radians  = rotate * (float)(Math.PI / 180.0);
+			var rotated  = Matrix4x4.identity;
+			rotated.m00 = (float)Math.Cos(radians); rotated.m01 = -(float)Math.Sin(radians);
+			rotated.m10 = (float)Math.Sin(radians); rotated.m11 = (float)Math.Cos(radians);
+			var back     = Matrix4x4.Translate(new Vector3(center.x, center.y, 0));
+			var moved    = Matrix4x4.Translate(new Vector3(translate.x, translate.y, 0));
+			return moved * back * rotated * scaled * toOrigin;
+		}
+
+		/// <summary>Exactly the identity, as the material system's matrix test asks (VMatrix::IsIdentity).</summary>
+		public static bool IsIdentity(Matrix4x4 matrix)
+		{
+			for (int row = 0; row < 4; row++)
+				for (int column = 0; column < 4; column++)
+					if (matrix[row, column] != (row == column ? 1.0f : 0.0f))
+						return false;
+			return true;
+		}
+
+		static void ReadPair(string[] tokens, ref int index, ref Vector2 value)
+		{
+			if (index + 2 < tokens.Length && SafeParse(tokens[index + 1], out float x) && SafeParse(tokens[index + 2], out float y))
+			{
+				value = new Vector2(x, y);
+				index += 2;
+			}
 		}
 
 		public static Vector4 ParseVector4(string input)
@@ -301,49 +368,42 @@ namespace Chisel.Import.Source.VPKTools
 			return result;
 		}
 
+		/// <summary>
+		/// The numbers of a VMT vector: "[x y z]" taken as written, "{r g b}" in 0..255 and divided down, and
+		/// a bare list as written. The closing bracket is not required, and reading stops at the first token
+		/// that is not a number - the files hold values like "{68.0 53.0 59.0 $model 1", where a missing quote
+		/// swallowed the next key, and the numbers in front of it still count.
+		/// </summary>
 		public static double[] ParseDoubles(string input)
 		{
-			if (string.IsNullOrEmpty(input))
+			if (string.IsNullOrWhiteSpace(input))
 			{
 				Debug.LogWarning($"Unexpected value found {input}");
 				return null;
 			}
 			input = input.Trim();
-			if (string.IsNullOrEmpty(input))
-			{
-				Debug.LogWarning($"Unexpected value found {input}");
-				return null;
-			}
-			bool isBytes = false;
-			if (input.StartsWith("[") &&
-				(input.EndsWith("]") || input.EndsWith("}")))
-			{
-				input = input.Substring(1, input.Length - 2);
-			} else
-			if (input.StartsWith("{") &&
-				(input.EndsWith("]") || input.EndsWith("}")))
-			{
-				input = input.Substring(1, input.Length - 2);
-				isBytes = true;
-			}
-			var values = input.Split(new [] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
 
-			var result = new double[values.Length];
-			for (var i = 0; i < values.Length; i++)
-			{
-				if (SafeParse(values[i], out result[i]))
-				{
-					if (isBytes)
-					{
-						result[i] /= 255.0;
-					}
-					continue;
-				}
+			var isBytes = input[0] == '{';
+			if (input[0] == '[' || input[0] == '{')
+				input = input.Substring(1);
 
+			var result = new List<double>();
+			foreach (var token in input.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries))
+			{
+				var number = token.TrimEnd(']', '}');
+				if (number.Length == 0 || !SafeParse(number, out double value))
+					break;
+				result.Add(isBytes ? value / 255.0 : value);
+				if (number.Length != token.Length)
+					break;
+			}
+
+			if (result.Count == 0)
+			{
 				Debug.LogWarning($"Unexpected value found '{input}' for doubles");
 				return null;
 			}
-			return result;
+			return result.ToArray();
 		}
 
 		public static Vector3[] ParsePoints(string value)
@@ -447,7 +507,81 @@ namespace Chisel.Import.Source.VPKTools
 				lines[i] = line;
 			}
 			
-			return Parse(lines);
+			return SplitMultiKeyLines(lines);
+		}
+
+		/// <summary>
+		/// Splits a line that holds more than one key/value pair, so each pair becomes its own line.
+		/// </summary>
+		/// <remarks>
+		/// <para>
+		/// Source's own KeyValues reader is token based and does not care about newlines, so a VMT may
+		/// legally write <c>$model 1 "$basetexture" "tools/toolsblack"</c> on one line. This parser is line
+		/// based, and ParseProperty joins everything after the first token into one value, which would make
+		/// that line <c>$model = "1 $basetexture tools/toolsblack"</c> and lose the base texture.
+		/// </para>
+		/// <para>
+		/// A key is only recognised here when it was quoted in the source. That is what separates the two
+		/// cases, and the difference matters: <c>"$animatedtexturevar" "$basetexture"</c> and
+		/// <c>"$baseTextureTransform" "center -0.5 -0.5 scale 1 1 $angle $translate"</c> both hold a $ token
+		/// as a value, and splitting on those would break them. Being inside one quoted token, they never
+		/// look like a key. An unquoted vector - <c>$color2 .25 .25 .25</c> - is untouched for the same
+		/// reason.
+		/// </para>
+		/// </remarks>
+		static TextParser SplitMultiKeyLines(string[] lines)
+		{
+			List<string> rewritten = null;
+			for (var i = 0; i < lines.Length; i++)
+			{
+				var split = SplitLineOnSecondKey(lines[i]);
+				if (split == null)
+				{
+					rewritten?.Add(lines[i]);
+					continue;
+				}
+				rewritten ??= new List<string>(lines.Take(i));
+				rewritten.AddRange(split);
+			}
+			return Parse(rewritten?.ToArray() ?? lines);
+		}
+
+		/// <summary>The line broken into one pair per entry, or null when it holds at most one.</summary>
+		static string[] SplitLineOnSecondKey(string line)
+		{
+			if (string.IsNullOrEmpty(line) || line.IndexOf('"') < 0)
+				return null;
+
+			var pieces = new List<string>();
+			var current = new StringBuilder();
+			int tokenCount = 0;
+			var offset = 0;
+			while (offset < line.Length)
+			{
+				if (char.IsWhiteSpace(line[offset])) { offset++; continue; }
+
+				bool quoted = line[offset] == '"';
+				int start = quoted ? offset + 1 : offset;
+				int end = start;
+				if (quoted) while (end < line.Length && line[end] != '"') end++;
+				else while (end < line.Length && !char.IsWhiteSpace(line[end]) && line[end] != '"') end++;
+				var token = line.Substring(start, end - start);
+				offset = quoted ? end + 1 : end;
+
+				// A quoted key after a complete pair starts a new one. Two tokens must already have been
+				// seen, or this is just the line's own key.
+				if (quoted && tokenCount >= 2 && token.Length > 0 && (token[0] == '$' || token[0] == '%'))
+				{
+					pieces.Add(current.ToString().Trim());
+					current.Clear();
+					tokenCount = 0;
+				}
+				if (current.Length > 0) current.Append(' ');
+				current.Append('"').Append(token).Append('"');
+				tokenCount++;
+			}
+			if (current.Length > 0) pieces.Add(current.ToString().Trim());
+			return pieces.Count > 1 ? pieces.ToArray() : null;
 		}
 
 		public static TextParser LoadTextFile(string path)
